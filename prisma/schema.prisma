@@ -262,6 +262,7 @@ model PaymentSession {
   resource          Resource?               @relation(fields: [resourceId], references: [id], onDelete: SetNull)
   seller            Seller?                 @relation(fields: [sellerId], references: [id], onDelete: SetNull)
   settlements       UptoSessionSettlement[]
+  stateTransitions  PaymentStateTransitionAudit[]
 
   @@index([network, status])
   @@index([sellerId, status])
@@ -590,4 +591,23 @@ model PrivilegedMutationAudit {
   outcome String
   previousHash String
   recordHash String @unique
+}
+
+model PaymentStateTransitionAudit {
+  id                String    @id @default(cuid())
+  sessionId         String
+  correlationId     String    @db.VarChar(64)
+  priorStatus       String
+  nextStatus        String
+  timestamp         DateTime  @default(now())
+  actorCategory     String    // "buyer", "facilitator", "seller", "system"
+  metadata          Json      // Redacted metadata: excludes signatures, credentials
+  createdAt         DateTime  @default(now())
+  session           PaymentSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@unique([sessionId, priorStatus, nextStatus, timestamp]) // Prevents duplicate transitions
+  @@index([sessionId, createdAt])
+  @@index([correlationId])
+  @@index([priorStatus, nextStatus])
+  @@index([timestamp])
 }

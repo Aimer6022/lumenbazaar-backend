@@ -47,6 +47,24 @@ export function registerPaymentSessionRoutes(
     return options.paymentSessionService.getSession(params.sessionId);
   });
 
+  app.get("/v1/payment-sessions/:sessionId/state-transitions", async (request) => {
+    const params = parseParams(request, z.object({ sessionId: z.string().min(1) }));
+    const query = parseBody(
+      request,
+      z
+        .object({
+          limit: z.number().int().positive().optional(),
+          offset: z.number().int().nonnegative().optional()
+        })
+        .optional()
+    );
+
+    return options.paymentSessionService.getStateTransitionHistory(params.sessionId, {
+      limit: query?.limit,
+      offset: query?.offset
+    });
+  });
+
   app.post("/v1/payment-sessions/:sessionId/settle", async (request) => {
     const params = parseParams(request, z.object({ sessionId: z.string().min(1) }));
     const body = parseBody(request, z.record(z.string(), z.unknown()));
