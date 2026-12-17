@@ -4,6 +4,7 @@ import { isIP } from "node:net";
 import { z } from "zod";
 
 import {
+  CompiledSchemaCache,
   LumenError,
   canonicalResourceUrl,
   type AppConfig,
@@ -112,13 +113,8 @@ export type ResourceStore = {
     deletedBy: string,
     options: ResourceMutationOptions
   ) => Promise<Resource>;
-  restoreResource: (
-    resourceId: string,
-    options: ResourceMutationOptions
-  ) => Promise<Resource>;
-  listExpiredResources: (
-    limit: number
-  ) => Promise<Array<{ id: string; restoreDeadline: Date }>>;
+  restoreResource: (resourceId: string, options: ResourceMutationOptions) => Promise<Resource>;
+  listExpiredResources: (limit: number) => Promise<Array<{ id: string; restoreDeadline: Date }>>;
   purgeResource: (resourceId: string) => Promise<void>;
 };
 
@@ -464,19 +460,34 @@ export class InMemoryResourceStore implements ResourceStore {
 
     this.resources.set(resourceId, tombstoned);
   }
+}
 
 export class ResourceService {
+  private readonly schemaCache: CompiledSchemaCache;
+
   constructor(
     private readonly config: AppConfig,
     private readonly sellerService: SellerService,
     private readonly store: ResourceStore = new InMemoryResourceStore(),
     private readonly indexingQueue?: ResourceChangeQueue,
     private readonly auditLogService?: AuditLogService,
-    private readonly fingerprintService?: ResourceFingerprintService
-  ) {}
+    private readonly fingerprintService?: ResourceFingerprintService,
+    schemaCache?: CompiledSchemaCache
+  ) {
+    this.schemaCache = schemaCache ?? new CompiledSchemaCache(config?.catalog?.schemaCache ?? {});
+  }
+
+  /** Bounded hit/miss/rejection metrics for the compiled-schema cache. */
+  schemaCacheMetrics() {
+    return this.schemaCache.metrics();
+  }
 
   async createResource(input: unknown, sellerContext?: { sellerId: string; auditable: boolean }) {
-    const resource = normalizeResourceInput(createResourceSchema.parse(input), this.config);
+    const resource = normalizeResourceInput(
+      createResourceSchema.parse(input),
+      this.config,
+      this.schemaCache
+    );
 
     // Enforce seller ownership when seller context is provided (authenticated request)
     if (sellerContext?.auditable && resource.sellerId !== sellerContext.sellerId) {
@@ -573,7 +584,11 @@ export class ResourceService {
 
     const patch = updateResourceSchema.parse(input);
     const expectedVersion = resolveExpectedVersion(options?.expectedVersion, patch.version);
-    const normalized = normalizeResourceInput(mergeResourcePatch(existing, patch), this.config);
+    const normalized = normalizeResourceInput(
+      mergeResourcePatch(existing, patch),
+      this.config,
+      this.schemaCache
+    );
 
     const seller = await this.sellerService.getSeller(existing.sellerId);
     await this.sellerService.requireActiveSeller(existing.sellerId, "write");
@@ -792,7 +807,8 @@ export class ResourceService {
 
 function normalizeResourceInput<T extends CreateResourceInput | (Resource & UpdateResourceInput)>(
   input: T,
-  config: AppConfig
+  config: AppConfig,
+  schemaCache: CompiledSchemaCache
 ): T {
   assertStellarPublicKey(input.payTo, "payTo");
   if (input.type === "mcp") {
@@ -800,8 +816,10 @@ function normalizeResourceInput<T extends CreateResourceInput | (Resource & Upda
   } else {
     validateRouteTemplate(input.routeTemplate, input.inputSchema as JsonObject);
   }
-  assertCatalogJsonSafe(input.inputSchema as JsonObject, "Input schema", 64 * 1024);
-  assertCatalogJsonSafe(input.outputSchema as JsonObject, "Output schema", 64 * 1024);
+  // Validated before caching and reused only for the identical canonical
+  // revision; invalid schemas throw and are never retained.
+  schemaCache.compile(input.inputSchema, "Input schema");
+  schemaCache.compile(input.outputSchema, "Output schema");
   assertCatalogJsonSafe(input.extensions as JsonObject, "Resource extensions", 32 * 1024);
   const amount = normalizeExactAmount(input.amount);
   const assetCode = input.assetCode.toUpperCase();

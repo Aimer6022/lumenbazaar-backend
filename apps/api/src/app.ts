@@ -5,6 +5,7 @@ import Fastify from "fastify";
 
 import {
   type AppConfig,
+  CompiledSchemaCache,
   getReleaseCommit,
   listConfiguredNetworks,
   loadConfig,
@@ -219,6 +220,13 @@ export function buildApiApp(options: BuildApiAppOptions = {}) {
   }
   const sellerService =
     options.sellerService ?? new SellerService(catalogPersistence.sellerStore, auditLogService);
+  const metricsService = options.metricsService ?? createMetricsService();
+  // One bounded compiled-schema cache shared by catalog validation and
+  // resource writes, so a schema compiled on either path is reused on both.
+  const schemaCache = new CompiledSchemaCache({
+    ...(config.catalog?.schemaCache ?? {}),
+    onEvent: (event, snapshot) => metricsService.recordSchemaCacheEvent?.(event, snapshot)
+  });
   const resourceService =
     options.resourceService ??
     new ResourceService(
@@ -226,7 +234,9 @@ export function buildApiApp(options: BuildApiAppOptions = {}) {
       sellerService,
       catalogPersistence.resourceStore,
       catalogPersistence.indexingQueue,
-      auditLogService
+      auditLogService,
+      undefined,
+      schemaCache
     );
   const sellerApiKeyService =
     options.sellerApiKeyService ??
@@ -268,7 +278,6 @@ export function buildApiApp(options: BuildApiAppOptions = {}) {
     }
   });
   registerRateLimitHook(app, { rateLimitService });
-  const metricsService = options.metricsService ?? createMetricsService();
   const operationalMetrics = createOperationalMetricsRefresher(config, metricsService);
   app.addHook("onClose", async () => operationalMetrics.close());
   const receiptService =
@@ -311,7 +320,8 @@ export function buildApiApp(options: BuildApiAppOptions = {}) {
       store: options.paymentSessionStore ?? paymentPersistence.paymentSessionStore
     });
   const catalogValidationService =
-    options.catalogValidationService ?? new CatalogValidationService(config, sellerService);
+    options.catalogValidationService ??
+    new CatalogValidationService(config, sellerService, { schemaCache });
   const catalogService =
     options.catalogService ??
     new CatalogService(catalogValidationService, resourceService, {

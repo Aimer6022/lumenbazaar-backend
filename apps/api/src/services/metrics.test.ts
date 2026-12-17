@@ -22,6 +22,46 @@ describe("MetricsService", () => {
     metrics.observeFinality("stellar:testnet", 750, "confirmed");
     metrics.recordReconciliation("stellar:testnet", "needs_review");
     metrics.recordCatalog("http", "accepted");
+    metrics.recordSchemaCacheEvent(
+      { type: "hit" },
+      {
+        hits: 1,
+        misses: 1,
+        evictions: 0,
+        expirations: 0,
+        rejections: {
+          invalid: 0,
+          too_large: 0,
+          too_large_for_cache: 0,
+          collision: 0,
+          in_flight_limit: 0
+        },
+        entries: 1,
+        bytes: 512,
+        maxEntries: 256,
+        maxBytes: 4_194_304
+      }
+    );
+    metrics.recordSchemaCacheEvent(
+      { type: "rejection", reason: "invalid" },
+      {
+        hits: 1,
+        misses: 1,
+        evictions: 0,
+        expirations: 0,
+        rejections: {
+          invalid: 1,
+          too_large: 0,
+          too_large_for_cache: 0,
+          collision: 0,
+          in_flight_limit: 0
+        },
+        entries: 1,
+        bytes: 512,
+        maxEntries: 256,
+        maxBytes: 4_194_304
+      }
+    );
     metrics.setDependencyStatus("postgres", true);
     metrics.setStuckSettlements("stellar:testnet", 2);
     metrics.setReconciliationBacklog("stellar:testnet", 1);
@@ -40,6 +80,12 @@ describe("MetricsService", () => {
     expect(output).toContain("lumenbazaar_finality_seconds");
     expect(output).toContain("lumenbazaar_reconciliation_total");
     expect(output).toContain("lumenbazaar_catalog_total");
+    expect(output).toContain('lumenbazaar_schema_cache_total{event="hit",reason="none"} 1');
+    expect(output).toContain(
+      'lumenbazaar_schema_cache_total{event="rejection",reason="invalid"} 1'
+    );
+    expect(output).toContain("lumenbazaar_schema_cache_entries 1");
+    expect(output).toContain("lumenbazaar_schema_cache_bytes 512");
     expect(output).toContain('lumenbazaar_dependency_up{dependency="postgres"} 1');
     expect(output).toContain('lumenbazaar_stuck_settlements{network="stellar:testnet"} 2');
     expect(output).toContain('lumenbazaar_reconciliation_backlog{network="stellar:testnet"} 1');
@@ -61,6 +107,7 @@ describe("MetricsService", () => {
       recordReplayRejection: vi.fn(),
       recordReconciliation: vi.fn(),
       recordCatalog: vi.fn(),
+      recordSchemaCacheEvent: vi.fn(),
       setDependencyStatus: vi.fn(),
       setStuckSettlements: vi.fn(),
       setReconciliationBacklog: vi.fn()

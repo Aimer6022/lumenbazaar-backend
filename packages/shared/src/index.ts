@@ -33,3 +33,4 @@ export * from "./resourceFingerprint.js";
 export * from "./db/privilegedAudit.js";
 export * from "./restorationPolicy.js";
 export * from "./compressionPolicy.js";
+export * from "./compiledSchemaCache.js";
