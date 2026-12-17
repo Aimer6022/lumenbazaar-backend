@@ -16,6 +16,7 @@ import {
   type ReceiptService
 } from "@lumenbazaar/stellar-payments";
 
+import { getRequestSignal } from "../http/requestContext.js";
 import { parseParams } from "../http/validation.js";
 import { type MetricsService } from "../services/metrics.js";
 import { type ReadinessService } from "../services/readiness.js";
@@ -158,16 +159,24 @@ export function registerFacilitatorRoutes(app: FastifyInstance, options: Facilit
   app.post("/v1/settle", async (request, reply) => {
     const startedAt = Date.now();
     const network = extractPaymentNetwork(request.body);
+    const signal = getRequestSignal();
 
     try {
       await assertPayeeSellerActive(request.body, options);
-      const result = await settlementService.settle(request.body);
+      const result = await settlementService.settle(request.body, { signal });
       reply.header("x-correlation-id", result.correlationId);
       await options.receiptStreams?.notifyReceipt(result.receiptId);
       options.metrics?.recordSettlementResult(result.network, "settled");
       options.metrics?.observeFinality(result.network, Date.now() - startedAt, "confirmed");
       return toLumenSettleResponse(result);
     } catch (error) {
+      // Check if error is due to cancellation
+      if (error instanceof DOMException && error.name === "AbortError") {
+        // Don't record as explicit failure; let reconciliation handle it
+        options.metrics?.recordReconciliation(network, "pending");
+        throw error;
+      }
+      
       options.metrics?.recordSettlementResult(network, "failed");
       options.metrics?.observeFinality(network, Date.now() - startedAt, "failed");
       if (

@@ -18,6 +18,11 @@ export type X402VerificationInput = {
   paymentPayload: ExactStellarPaymentPayload;
   paymentRequirements: ExactStellarPaymentRequirements;
   normalizedRequest: NormalizedVerifyPaymentRequest;
+  /**
+   * Optional abort signal for cancelling the operation.
+   * When aborted, the operation should exit cleanly.
+   */
+  signal?: AbortSignal;
 };
 
 export type X402VerificationResult = {
