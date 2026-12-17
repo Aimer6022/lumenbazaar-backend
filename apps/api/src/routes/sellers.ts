@@ -29,6 +29,17 @@ export function registerSellerRoutes(app: FastifyInstance, options: SellerRouteO
   });
 
   /**
+   * GET /v1/sellers/:sellerId/domain-verification
+   * Read-only verification lifecycle state (active, expiring, expired, or
+   * renewal-pending) with issue/expiry timestamps. Never rotates the
+   * outstanding challenge and never returns the challenge token.
+   */
+  app.get("/v1/sellers/:sellerId/domain-verification", async (request) => {
+    const params = parseParams(request, z.object({ sellerId: z.string().min(1) }));
+    return sellerService.getDomainVerification(params.sellerId);
+  });
+
+  /**
    * POST /v1/sellers/:sellerId/api-keys
    * Issue a scoped seller API key. The plaintext key is returned exactly once;
    * only a SHA-256 hash is stored.

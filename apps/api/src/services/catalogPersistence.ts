@@ -1,5 +1,3 @@
-import { randomUUID } from "node:crypto";
-
 import { Prisma, PrismaClient } from "@prisma/client";
 import { Queue } from "bullmq";
 import { Redis } from "ioredis";
@@ -56,7 +54,12 @@ import {
   type SellerApiKeyRecord,
   type SellerApiKeyStore
 } from "./sellerApiKeys.js";
-import { InMemorySellerStore, type CreateSellerInput, type SellerStore } from "./sellers.js";
+import {
+  InMemorySellerStore,
+  type CreateSellerInput,
+  type DomainVerificationIssuance,
+  type SellerStore
+} from "./sellers.js";
 
 export class PrismaSellerStore implements SellerStore {
   constructor(private readonly db: PrismaClient) {}
@@ -82,35 +85,68 @@ export class PrismaSellerStore implements SellerStore {
     return row === null ? undefined : mapSeller(row);
   }
 
-  async upsertDomainChallenge(
-    sellerId: string,
-    domain: string,
-    method: SellerDomain["verificationMethod"]
-  ) {
-    return mapSellerDomain(
-      await this.db.sellerDomain.upsert({
-        where: { sellerId_domain: { sellerId, domain } },
-        create: {
-          sellerId,
-          domain,
-          verificationMethod: method,
-          challengeToken: `lumenbazaar-${randomUUID().replaceAll("-", "")}`
-        },
-        update: {}
-      })
-    );
+  async getDomainVerification(sellerId: string, domain: string) {
+    const row = await this.db.sellerDomain.findUnique({
+      where: { sellerId_domain: { sellerId, domain } }
+    });
+    return row === null ? undefined : mapSellerDomain(row);
   }
 
-  async markDomainVerified(sellerId: string, domain: string) {
-    const verifiedAt = new Date();
+  async rotateDomainChallenge(
+    sellerId: string,
+    domain: string,
+    method: SellerDomain["verificationMethod"],
+    challengeToken: string,
+    issuedAt: string
+  ) {
+    const issued = new Date(issuedAt);
+    return this.db.$transaction(async (tx) => {
+      const existing = await tx.sellerDomain.findUnique({
+        where: { sellerId_domain: { sellerId, domain } }
+      });
+      const renewalPendingAt = existing?.verifiedAt ? issued : null;
+      return mapSellerDomain(
+        await tx.sellerDomain.upsert({
+          where: { sellerId_domain: { sellerId, domain } },
+          create: {
+            sellerId,
+            domain,
+            verificationMethod: method,
+            challengeToken,
+            challengeIssuedAt: issued,
+            renewalPendingAt
+          },
+          // Rotating replaces the token, invalidating every prior
+          // challenge; identity and evidence timestamps are preserved.
+          update: {
+            verificationMethod: method,
+            challengeToken,
+            challengeIssuedAt: issued,
+            renewalPendingAt
+          }
+        })
+      );
+    });
+  }
+
+  async markDomainVerified(sellerId: string, domain: string, issuance: DomainVerificationIssuance) {
+    const verifiedAt = new Date(issuance.verifiedAt);
+    const verificationExpiresAt = new Date(issuance.verificationExpiresAt);
     return this.db.$transaction(async (tx) => {
       const seller = await tx.seller.update({
         where: { id: sellerId, domain },
-        data: { domainVerifiedAt: verifiedAt }
+        data: { domainVerifiedAt: verifiedAt, domainVerificationExpiresAt: verificationExpiresAt }
       });
       await tx.sellerDomain.updateMany({
         where: { sellerId, domain },
-        data: { verifiedAt }
+        data: {
+          verifiedAt,
+          verificationExpiresAt,
+          renewalPendingAt: null,
+          // Consume the satisfied challenge so its evidence cannot replay.
+          challengeToken: issuance.nextChallengeToken,
+          challengeIssuedAt: verifiedAt
+        }
       });
       return mapSeller(seller);
     });
@@ -838,6 +874,7 @@ function mapSeller(row: Prisma.SellerGetPayload<object>): Seller {
     suspendedAt: row.suspendedAt?.toISOString() ?? null,
     suspensionReason: row.suspensionReason,
     domainVerifiedAt: row.domainVerifiedAt?.toISOString() ?? null,
+    domainVerificationExpiresAt: row.domainVerificationExpiresAt?.toISOString() ?? null,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString()
   };
@@ -847,7 +884,10 @@ function mapSellerDomain(row: Prisma.SellerDomainGetPayload<object>): SellerDoma
   return {
     ...row,
     verificationMethod: row.verificationMethod as SellerDomain["verificationMethod"],
+    challengeIssuedAt: row.challengeIssuedAt.toISOString(),
     verifiedAt: row.verifiedAt?.toISOString() ?? null,
+    verificationExpiresAt: row.verificationExpiresAt?.toISOString() ?? null,
+    renewalPendingAt: row.renewalPendingAt?.toISOString() ?? null,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString()
   };

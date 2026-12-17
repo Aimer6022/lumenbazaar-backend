@@ -2597,6 +2597,11 @@
                     "walletAddress": { "type": "string" },
                     "domain": { "type": "string" },
                     "domainVerifiedAt": { "type": ["string", "null"], "format": "date-time" },
+                    "domainVerificationExpiresAt": {
+                      "type": ["string", "null"],
+                      "format": "date-time",
+                      "description": "When the current domain ownership evidence expires. Expired evidence must be renewed before sensitive catalog changes."
+                    },
                     "status": {
                       "type": "string",
                       "enum": ["active", "suspended"],
@@ -2742,6 +2747,11 @@
                     "walletAddress": { "type": "string" },
                     "domain": { "type": "string" },
                     "domainVerifiedAt": { "type": ["string", "null"], "format": "date-time" },
+                    "domainVerificationExpiresAt": {
+                      "type": ["string", "null"],
+                      "format": "date-time",
+                      "description": "When the current domain ownership evidence expires. Expired evidence must be renewed before sensitive catalog changes."
+                    },
                     "status": {
                       "type": "string",
                       "enum": ["active", "suspended"],
@@ -3124,12 +3134,28 @@
     "/v1/sellers/{sellerId}/verify-domain": {
       "post": {
         "operationId": "verifySellerDomain",
-        "summary": "Create or complete a seller domain verification challenge.",
+        "summary": "Rotate a seller domain verification/renewal challenge, or complete it with evidence. Evidence is time-bounded and must be renewed before expiry.",
         "tags": ["sellers"],
         "requestBody": {
           "required": true,
           "content": {
-            "application/json": { "schema": { "type": "object", "additionalProperties": true } }
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "method": {
+                    "type": "string",
+                    "enum": ["well-known", "dns"],
+                    "default": "well-known"
+                  },
+                  "evidence": {
+                    "type": "string",
+                    "description": "Published challenge evidence. Only the current (unrotated) challenge can verify or renew."
+                  }
+                }
+              }
+            }
           }
         },
         "responses": {
@@ -3154,7 +3180,194 @@
               }
             },
             "content": {
-              "application/json": { "schema": { "type": "object", "additionalProperties": true } }
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "sellerId",
+                    "domain",
+                    "method",
+                    "challengeToken",
+                    "challenge",
+                    "verified",
+                    "state",
+                    "domainVerifiedAt",
+                    "verificationIssuedAt",
+                    "verificationExpiresAt",
+                    "challengeIssuedAt",
+                    "renewalPendingAt"
+                  ],
+                  "properties": {
+                    "sellerId": { "type": "string" },
+                    "domain": { "type": "string" },
+                    "method": { "type": "string", "enum": ["well-known", "dns"] },
+                    "challengeToken": {
+                      "type": "string",
+                      "description": "Current challenge token. Rotated on every challenge issue and consumed on success, so prior challenges cannot renew verification."
+                    },
+                    "challenge": { "type": "string" },
+                    "verified": {
+                      "type": "boolean",
+                      "description": "Whether the persisted evidence is current (unexpired) right now."
+                    },
+                    "state": {
+                      "type": "string",
+                      "enum": ["unverified", "active", "expiring", "expired", "renewal-pending"],
+                      "description": "Domain verification lifecycle state derived from persisted issue/expiry timestamps. Expired evidence is never reported as active."
+                    },
+                    "domainVerifiedAt": { "type": ["string", "null"], "format": "date-time" },
+                    "verificationIssuedAt": { "type": ["string", "null"], "format": "date-time" },
+                    "verificationExpiresAt": { "type": ["string", "null"], "format": "date-time" },
+                    "challengeIssuedAt": { "type": "string", "format": "date-time" },
+                    "renewalPendingAt": { "type": ["string", "null"], "format": "date-time" }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded. The client must wait before retrying. See Retry-After header.",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "error"],
+                  "properties": {
+                    "ok": { "type": "boolean", "enum": [false] },
+                    "error": {
+                      "type": "object",
+                      "required": ["code", "message"],
+                      "properties": {
+                        "code": { "type": "string" },
+                        "message": { "type": "string" },
+                        "details": { "type": "object", "additionalProperties": true }
+                      }
+                    },
+                    "requestId": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error response",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "error"],
+                  "properties": {
+                    "ok": { "type": "boolean", "enum": [false] },
+                    "error": {
+                      "type": "object",
+                      "required": ["code", "message"],
+                      "properties": {
+                        "code": { "type": "string" },
+                        "message": { "type": "string" },
+                        "details": { "type": "object", "additionalProperties": true }
+                      }
+                    },
+                    "requestId": { "type": "string" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sellers/{sellerId}/domain-verification": {
+      "get": {
+        "operationId": "getSellerDomainVerification",
+        "summary": "Read the seller domain verification lifecycle state and issue/expiry timestamps without rotating the challenge.",
+        "tags": ["sellers"],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "sellerId",
+                    "domain",
+                    "method",
+                    "verified",
+                    "state",
+                    "verificationIssuedAt",
+                    "verificationExpiresAt",
+                    "renewalPendingAt"
+                  ],
+                  "properties": {
+                    "sellerId": { "type": "string" },
+                    "domain": { "type": "string" },
+                    "method": { "type": ["string", "null"], "enum": ["well-known", "dns", null] },
+                    "verified": { "type": "boolean" },
+                    "state": {
+                      "type": "string",
+                      "enum": ["unverified", "active", "expiring", "expired", "renewal-pending"],
+                      "description": "Domain verification lifecycle state derived from persisted issue/expiry timestamps. Expired evidence is never reported as active."
+                    },
+                    "verificationIssuedAt": { "type": ["string", "null"], "format": "date-time" },
+                    "verificationExpiresAt": { "type": ["string", "null"], "format": "date-time" },
+                    "renewalPendingAt": { "type": ["string", "null"], "format": "date-time" }
+                  }
+                }
+              }
             }
           },
           "429": {

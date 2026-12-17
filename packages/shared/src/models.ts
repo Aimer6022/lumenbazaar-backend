@@ -44,7 +44,10 @@ export type Seller = {
   displayName: string;
   walletAddress: string;
   domain: string;
+  /** When the current domain ownership evidence was issued; null if never verified. */
   domainVerifiedAt: string | null;
+  /** When the current domain ownership evidence expires; null if never verified. */
+  domainVerificationExpiresAt: string | null;
   /** Seller lifecycle status: `active` or `suspended`. Suspended sellers cannot perform write or paid-resource operations. */
   status: SellerStatus;
   suspendedAt: string | null;
@@ -59,7 +62,14 @@ export type SellerDomain = {
   domain: string;
   verificationMethod: "well-known" | "dns";
   challengeToken: string;
+  /** When the current renewal/verification challenge was issued (rotated). */
+  challengeIssuedAt: string;
+  /** When the current ownership evidence was issued; null if never verified. */
   verifiedAt: string | null;
+  /** When the current ownership evidence expires; null if never verified. */
+  verificationExpiresAt: string | null;
+  /** When an outstanding renewal challenge was issued for a verified domain. */
+  renewalPendingAt: string | null;
   createdAt: string;
   updatedAt: string;
 };

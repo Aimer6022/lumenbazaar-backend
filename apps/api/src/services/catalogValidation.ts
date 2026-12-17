@@ -58,11 +58,11 @@ export class CatalogValidationService {
         pushLumenError(error, errors, ["resource", "url"]);
       }
 
-      if (seller.domainVerifiedAt === null) {
+      if (!this.sellerService.isDomainVerificationCurrent(seller)) {
         errors.push(
           issue(
             "SELLER_DOMAIN_UNVERIFIED",
-            "Catalog publication requires verified seller domain ownership.",
+            "Catalog publication requires current (unexpired) verified seller domain ownership.",
             ["sellerId"]
           )
         );

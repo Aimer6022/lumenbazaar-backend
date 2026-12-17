@@ -598,6 +598,7 @@ export class InMemoryResourceStore implements ResourceStore {
 
     this.resources.set(resourceId, tombstoned);
   }
+}
 
   async bulkSetResourceStatus(input: BulkSetResourceStatusInput) {
     // Validate the whole batch and apply it in one synchronous section, with
@@ -687,6 +688,7 @@ export class ResourceService {
 
     const seller = await this.sellerService.getSeller(resource.sellerId);
     await this.sellerService.requireActiveSeller(resource.sellerId, "write");
+    await this.sellerService.requireCurrentDomainVerification(resource.sellerId, "resource.create");
     assertSafeResourceTarget(resource.url, resource.type, resource.routeTemplate, seller.domain);
     const created = await this.store.createResource(resource);
 
@@ -767,6 +769,7 @@ export class ResourceService {
 
     const seller = await this.sellerService.getSeller(existing.sellerId);
     await this.sellerService.requireActiveSeller(existing.sellerId, "write");
+    await this.sellerService.requireCurrentDomainVerification(existing.sellerId, "resource.update");
     assertSafeResourceTarget(
       normalized.url,
       normalized.type,
@@ -1030,6 +1033,10 @@ export class ResourceService {
     }
 
     await this.sellerService.requireActiveSeller(existing.sellerId, "write");
+    await this.sellerService.requireCurrentDomainVerification(
+      existing.sellerId,
+      "resource.rollback"
+    );
 
     const expectedVersion = resolveExpectedVersion(options?.expectedVersion, undefined);
 

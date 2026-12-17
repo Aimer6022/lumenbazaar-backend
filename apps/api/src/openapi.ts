@@ -279,6 +279,12 @@ const seller: SchemaObject = {
     walletAddress: { type: "string" },
     domain: { type: "string" },
     domainVerifiedAt: { type: ["string", "null"], format: "date-time" },
+    domainVerificationExpiresAt: {
+      type: ["string", "null"],
+      format: "date-time",
+      description:
+        "When the current domain ownership evidence expires. Expired evidence must be renewed before sensitive catalog changes."
+    },
     status: {
       type: "string",
       enum: ["active", "suspended"],
@@ -289,6 +295,76 @@ const seller: SchemaObject = {
     suspensionReason: { type: ["string", "null"] },
     createdAt: { type: "string", format: "date-time" },
     updatedAt: { type: "string", format: "date-time" }
+  }
+};
+
+const sellerDomainVerificationState: SchemaObject = {
+  type: "string",
+  enum: ["unverified", "active", "expiring", "expired", "renewal-pending"],
+  description:
+    "Domain verification lifecycle state derived from persisted issue/expiry timestamps. Expired evidence is never reported as active."
+};
+
+const sellerDomainVerification: SchemaObject = {
+  type: "object",
+  required: [
+    "sellerId",
+    "domain",
+    "method",
+    "challengeToken",
+    "challenge",
+    "verified",
+    "state",
+    "domainVerifiedAt",
+    "verificationIssuedAt",
+    "verificationExpiresAt",
+    "challengeIssuedAt",
+    "renewalPendingAt"
+  ],
+  properties: {
+    sellerId: { type: "string" },
+    domain: { type: "string" },
+    method: { type: "string", enum: ["well-known", "dns"] },
+    challengeToken: {
+      type: "string",
+      description:
+        "Current challenge token. Rotated on every challenge issue and consumed on success, so prior challenges cannot renew verification."
+    },
+    challenge: { type: "string" },
+    verified: {
+      type: "boolean",
+      description: "Whether the persisted evidence is current (unexpired) right now."
+    },
+    state: sellerDomainVerificationState,
+    domainVerifiedAt: { type: ["string", "null"], format: "date-time" },
+    verificationIssuedAt: { type: ["string", "null"], format: "date-time" },
+    verificationExpiresAt: { type: ["string", "null"], format: "date-time" },
+    challengeIssuedAt: { type: "string", format: "date-time" },
+    renewalPendingAt: { type: ["string", "null"], format: "date-time" }
+  }
+};
+
+const sellerDomainVerificationStatus: SchemaObject = {
+  type: "object",
+  required: [
+    "sellerId",
+    "domain",
+    "method",
+    "verified",
+    "state",
+    "verificationIssuedAt",
+    "verificationExpiresAt",
+    "renewalPendingAt"
+  ],
+  properties: {
+    sellerId: { type: "string" },
+    domain: { type: "string" },
+    method: { type: ["string", "null"], enum: ["well-known", "dns", null] },
+    verified: { type: "boolean" },
+    state: sellerDomainVerificationState,
+    verificationIssuedAt: { type: ["string", "null"], format: "date-time" },
+    verificationExpiresAt: { type: ["string", "null"], format: "date-time" },
+    renewalPendingAt: { type: ["string", "null"], format: "date-time" }
   }
 };
 
@@ -1033,10 +1109,31 @@ export const apiRouteContracts: RouteContract[] = [
     method: "post",
     path: "/v1/sellers/{sellerId}/verify-domain",
     operationId: "verifySellerDomain",
-    summary: "Create or complete a seller domain verification challenge.",
+    summary:
+      "Rotate a seller domain verification/renewal challenge, or complete it with evidence. Evidence is time-bounded and must be renewed before expiry.",
     tags: ["sellers"],
-    requestBody: jsonObject,
-    response: jsonObject
+    requestBody: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        method: { type: "string", enum: ["well-known", "dns"], default: "well-known" },
+        evidence: {
+          type: "string",
+          description:
+            "Published challenge evidence. Only the current (unrotated) challenge can verify or renew."
+        }
+      }
+    },
+    response: sellerDomainVerification
+  },
+  {
+    method: "get",
+    path: "/v1/sellers/{sellerId}/domain-verification",
+    operationId: "getSellerDomainVerification",
+    summary:
+      "Read the seller domain verification lifecycle state and issue/expiry timestamps without rotating the challenge.",
+    tags: ["sellers"],
+    response: sellerDomainVerificationStatus
   },
   {
     method: "post",
