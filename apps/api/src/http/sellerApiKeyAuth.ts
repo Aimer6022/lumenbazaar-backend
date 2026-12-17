@@ -12,6 +12,7 @@ import {
 } from "@lumenbazaar/shared";
 
 import { type SellerApiKeyService } from "../services/sellerApiKeys.js";
+import { type SellerApiKeyUsageService } from "../services/sellerApiKeyUsage.js";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -24,6 +25,13 @@ export type SellerApiKeyAuthOptions = {
   sellerApiKeyService: SellerApiKeyService;
   /** Resolves the owning seller of a resource for write authorization. */
   resolveResourceSeller?: (resourceId: string) => Promise<string | undefined>;
+  /**
+   * When provided, every request authenticated with a seller API key is
+   * recorded in the usage audit (key identifier, route template, outcome
+   * class, source fingerprint). Requests whose key fails authentication are
+   * not attributable to a key identifier and are not recorded.
+   */
+  sellerApiKeyUsageService?: SellerApiKeyUsageService;
 };
 
 /**
@@ -45,6 +53,37 @@ export function registerSellerApiKeyAuth(app: FastifyInstance, options: SellerAp
     // Throws LumenError (401/400) for invalid, revoked, or expired keys.
     request.sellerApiKeyPrincipal = await options.sellerApiKeyService.authenticate(presented);
   });
+
+  if (options.sellerApiKeyUsageService !== undefined) {
+    const usageService = options.sellerApiKeyUsageService;
+    app.addHook("onResponse", async (request, reply) => {
+      const principal = request.sellerApiKeyPrincipal;
+      if (principal === undefined) {
+        return;
+      }
+      try {
+        await usageService.recordUsage({
+          sellerId: principal.sellerId,
+          keyId: principal.keyId,
+          method: request.method,
+          routeTemplate: request.routeOptions.url,
+          statusCode: reply.statusCode,
+          sourceAddress: request.ip,
+          userAgent:
+            typeof request.headers["user-agent"] === "string"
+              ? request.headers["user-agent"]
+              : undefined
+        });
+      } catch (error) {
+        // The response has already been sent; a failed audit write must not
+        // change its outcome. Log without key material or source details.
+        request.log.warn(
+          { err: error, keyId: principal.keyId },
+          "seller API key usage audit record failed"
+        );
+      }
+    });
+  }
 
   app.addHook("preHandler", async (request) => {
     const principal = request.sellerApiKeyPrincipal;

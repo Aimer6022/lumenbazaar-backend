@@ -160,7 +160,13 @@ export const envSchema = z.object({
    * with parallel calls.
    */
   MCP_TOOL_CONCURRENCY_PER_CLIENT: z.coerce.number().int().positive().default(5),
-  MCP_TOOL_CONCURRENCY_GLOBAL: z.coerce.number().int().positive().default(50)
+  MCP_TOOL_CONCURRENCY_GLOBAL: z.coerce.number().int().positive().default(50),
+  /**
+   * Days seller API key usage audit records are retained before cleanup
+   * deletes them. Records carry only the key identifier, route template,
+   * outcome class, timestamp, and a keyed source fingerprint.
+   */
+  SELLER_API_KEY_USAGE_RETENTION_DAYS: z.coerce.number().int().min(1).max(3650).default(90)
 });
 
 export type RawEnv = z.input<typeof envSchema>;
@@ -537,6 +543,14 @@ export const configKeyMetadata: Record<keyof RawEnv, ConfigKeyMetadata> = {
     sensitivity: "non-secret",
     section: "settlement",
     description: "Maximum wall-clock duration in milliseconds of one Horizon history traversal."
+  },
+  SELLER_API_KEY_USAGE_RETENTION_DAYS: {
+    owner: "api",
+    sensitivity: "non-secret",
+    section: "api",
+    description:
+      "Days seller API key usage audit records are retained before cleanup deletes them.",
+    notes: "Usage records never contain key material, raw IP addresses, tokens, or request bodies."
   }
 };
 
@@ -584,6 +598,9 @@ export type AppConfig = {
   };
   eventStreams: {
     signingSecret: string | undefined;
+  };
+  sellerApiKeyUsage: {
+    retentionDays: number;
   };
   features: {
     uptoScheme: boolean;
@@ -729,6 +746,9 @@ export function loadConfig(
     },
     eventStreams: {
       signingSecret: env.EVENT_STREAM_SIGNING_SECRET
+    },
+    sellerApiKeyUsage: {
+      retentionDays: env.SELLER_API_KEY_USAGE_RETENTION_DAYS
     },
     features: {
       uptoScheme: env.ENABLE_UPTO_SCHEME

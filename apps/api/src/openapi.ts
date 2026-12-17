@@ -780,6 +780,131 @@ const sellerApiKeyList: SchemaObject = {
   }
 };
 
+const sellerApiKeyUsageOutcome: SchemaObject = {
+  type: "string",
+  enum: ["success", "denied", "rate_limited", "client_error", "server_error"],
+  description:
+    "Outcome class derived from the response status: success (2xx/3xx), denied (401/403), rate_limited (429), client_error (other 4xx), server_error (5xx)."
+};
+
+const sellerApiKeyUsageRecord: SchemaObject = {
+  type: "object",
+  required: [
+    "id",
+    "sellerId",
+    "keyId",
+    "method",
+    "routeTemplate",
+    "outcome",
+    "statusCode",
+    "sourceFingerprint",
+    "createdAt"
+  ],
+  properties: {
+    id: { type: "string" },
+    sellerId: { type: "string" },
+    keyId: {
+      type: "string",
+      description: "Identifier of the API key that was used; never the key secret or its hash."
+    },
+    method: { type: "string" },
+    routeTemplate: {
+      type: "string",
+      description:
+        "Route template (for example /v1/sellers/:sellerId/api-keys), never a concrete URL or query string."
+    },
+    outcome: sellerApiKeyUsageOutcome,
+    statusCode: { type: "integer" },
+    sourceFingerprint: {
+      type: "string",
+      description:
+        "Keyed one-way fingerprint of the caller. Raw IP addresses, tokens, and request bodies are never stored."
+    },
+    createdAt: { type: "string", format: "date-time" }
+  }
+};
+
+const sellerApiKeyUsageList: SchemaObject = {
+  type: "object",
+  required: ["usage", "nextCursor"],
+  properties: {
+    usage: { type: "array", items: sellerApiKeyUsageRecord },
+    nextCursor: { type: ["string", "null"] }
+  }
+};
+
+const sellerApiKeyUsageSummary: SchemaObject = {
+  type: "object",
+  required: ["sellerId", "from", "to", "total", "byOutcome", "byKey", "byRoute"],
+  properties: {
+    sellerId: { type: "string" },
+    from: { type: "string", format: "date-time" },
+    to: { type: "string", format: "date-time" },
+    total: { type: "integer", minimum: 0 },
+    byOutcome: {
+      type: "array",
+      items: {
+        type: "object",
+        required: ["outcome", "count"],
+        properties: {
+          outcome: sellerApiKeyUsageOutcome,
+          count: { type: "integer", minimum: 0 }
+        }
+      }
+    },
+    byKey: {
+      type: "array",
+      maxItems: 100,
+      items: {
+        type: "object",
+        required: ["keyId", "count", "lastSeenAt"],
+        properties: {
+          keyId: { type: "string" },
+          count: { type: "integer", minimum: 0 },
+          lastSeenAt: { type: ["string", "null"], format: "date-time" }
+        }
+      }
+    },
+    byRoute: {
+      type: "array",
+      maxItems: 100,
+      items: {
+        type: "object",
+        required: ["method", "routeTemplate", "count", "lastSeenAt"],
+        properties: {
+          method: { type: "string" },
+          routeTemplate: { type: "string" },
+          count: { type: "integer", minimum: 0 },
+          lastSeenAt: { type: ["string", "null"], format: "date-time" }
+        }
+      }
+    },
+    firstSeenAt: { type: ["string", "null"], format: "date-time" },
+    lastSeenAt: { type: ["string", "null"], format: "date-time" }
+  }
+};
+
+const usageKeyIdQueryParameter: RouteParameter = {
+  name: "keyId",
+  in: "query",
+  description: "Only return usage recorded for this API key identifier.",
+  schema: { type: "string" }
+};
+
+const usageFromQueryParameter: RouteParameter = {
+  name: "from",
+  in: "query",
+  description: "Only return usage at or after this timestamp.",
+  schema: { type: "string", format: "date-time" }
+};
+
+const usageToQueryParameter: RouteParameter = {
+  name: "to",
+  in: "query",
+  description: "Only return usage at or before this timestamp.",
+  schema: { type: "string", format: "date-time" }
+};
+
 export const apiRouteContracts: RouteContract[] = [
   {
     method: "get",
@@ -1032,6 +1157,45 @@ export const apiRouteContracts: RouteContract[] = [
     summary: "Immediately revoke a seller API key; revocation is terminal.",
     tags: ["sellers"],
     response: sellerApiKey
+  },
+  {
+    method: "get",
+    path: "/v1/sellers/{sellerId}/api-keys/usage",
+    operationId: "listSellerApiKeyUsage",
+    summary:
+      "List seller API key usage audit records, newest first. Requires a seller API key with the seller:read scope for this seller; records reference keys by identifier only and never contain key material, raw IP addresses, tokens, or request bodies.",
+    tags: ["sellers"],
+    parameters: [
+      usageKeyIdQueryParameter,
+      {
+        name: "outcome",
+        in: "query",
+        description: "Only return usage with this outcome class.",
+        schema: sellerApiKeyUsageOutcome
+      },
+      usageFromQueryParameter,
+      usageToQueryParameter,
+      cursorQueryParameter,
+      {
+        name: "limit",
+        in: "query",
+        description: "Maximum records per page. Default 25, maximum 100.",
+        schema: { type: "integer", minimum: 1, maximum: 100, default: 25 }
+      }
+    ],
+    privateResponse: true,
+    response: sellerApiKeyUsageList
+  },
+  {
+    method: "get",
+    path: "/v1/sellers/{sellerId}/api-keys/usage/summary",
+    operationId: "summarizeSellerApiKeyUsage",
+    summary:
+      "Summarize seller API key usage by outcome, key, and route template over a window of at most 366 days (default: the last 30 days). Requires a seller API key with the seller:read scope for this seller.",
+    tags: ["sellers"],
+    parameters: [usageKeyIdQueryParameter, usageFromQueryParameter, usageToQueryParameter],
+    privateResponse: true,
+    response: sellerApiKeyUsageSummary
   },
   {
     method: "get",

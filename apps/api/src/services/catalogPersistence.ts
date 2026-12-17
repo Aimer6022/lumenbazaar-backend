@@ -52,6 +52,15 @@ import {
   type SellerApiKeyRecord,
   type SellerApiKeyStore
 } from "./sellerApiKeys.js";
+import {
+  InMemorySellerApiKeyUsageStore,
+  MAX_SELLER_API_KEY_USAGE_SUMMARY_GROUPS,
+  type SellerApiKeyUsageListQuery,
+  type SellerApiKeyUsageOutcome,
+  type SellerApiKeyUsageRecord,
+  type SellerApiKeyUsageStore,
+  type SellerApiKeyUsageSummaryQuery
+} from "./sellerApiKeyUsage.js";
 import { InMemorySellerStore, type CreateSellerInput, type SellerStore } from "./sellers.js";
 
 export class PrismaSellerStore implements SellerStore {
@@ -567,6 +576,139 @@ export class PrismaSellerApiKeyStore implements SellerApiKeyStore {
   }
 }
 
+export class PrismaSellerApiKeyUsageStore implements SellerApiKeyUsageStore {
+  constructor(private readonly db: PrismaClient) {}
+
+  async create(input: Omit<SellerApiKeyUsageRecord, "id">) {
+    return mapSellerApiKeyUsage(
+      await this.db.sellerApiKeyUsage.create({
+        data: { ...input, createdAt: new Date(input.createdAt) }
+      })
+    );
+  }
+
+  async list(query: SellerApiKeyUsageListQuery) {
+    const rows = await this.db.sellerApiKeyUsage.findMany({
+      where: {
+        sellerId: query.sellerId,
+        ...(query.keyId === undefined ? {} : { keyId: query.keyId }),
+        ...(query.outcome === undefined ? {} : { outcome: query.outcome }),
+        ...(query.from === undefined && query.to === undefined
+          ? {}
+          : {
+              createdAt: {
+                ...(query.from === undefined ? {} : { gte: query.from }),
+                ...(query.to === undefined ? {} : { lte: query.to })
+              }
+            }),
+        ...(query.cursor?.createdAt === undefined
+          ? {}
+          : {
+              OR: [
+                { createdAt: { lt: new Date(query.cursor.createdAt) } },
+                {
+                  createdAt: new Date(query.cursor.createdAt),
+                  id: { lt: query.cursor.id }
+                }
+              ]
+            })
+      },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      take: query.limit
+    });
+    return rows.map(mapSellerApiKeyUsage);
+  }
+
+  async summarize(query: SellerApiKeyUsageSummaryQuery) {
+    const where = {
+      sellerId: query.sellerId,
+      ...(query.keyId === undefined ? {} : { keyId: query.keyId }),
+      createdAt: { gte: query.from, lte: query.to }
+    };
+    const [total, outcomeGroups, keyGroups, routeGroups, bounds] = await Promise.all([
+      this.db.sellerApiKeyUsage.count({ where }),
+      this.db.sellerApiKeyUsage.groupBy({
+        by: ["outcome"],
+        where,
+        _count: { _all: true }
+      }),
+      this.db.sellerApiKeyUsage.groupBy({
+        by: ["keyId"],
+        where,
+        _count: { _all: true },
+        _max: { createdAt: true },
+        orderBy: { _count: { keyId: "desc" } },
+        take: MAX_SELLER_API_KEY_USAGE_SUMMARY_GROUPS
+      }),
+      this.db.sellerApiKeyUsage.groupBy({
+        by: ["method", "routeTemplate"],
+        where,
+        _count: { _all: true },
+        _max: { createdAt: true },
+        orderBy: { _count: { routeTemplate: "desc" } },
+        take: MAX_SELLER_API_KEY_USAGE_SUMMARY_GROUPS
+      }),
+      this.db.sellerApiKeyUsage.aggregate({
+        where,
+        _min: { createdAt: true },
+        _max: { createdAt: true }
+      })
+    ]);
+    return {
+      total,
+      byOutcome: outcomeGroups.map((group) => ({
+        outcome: group.outcome as SellerApiKeyUsageOutcome,
+        count: group._count._all
+      })),
+      byKey: keyGroups.map((group) => ({
+        keyId: group.keyId,
+        count: group._count._all,
+        lastSeenAt: group._max.createdAt?.toISOString() ?? null
+      })),
+      byRoute: routeGroups.map((group) => ({
+        method: group.method,
+        routeTemplate: group.routeTemplate,
+        count: group._count._all,
+        lastSeenAt: group._max.createdAt?.toISOString() ?? null
+      })),
+      firstSeenAt: bounds._min.createdAt?.toISOString() ?? null,
+      lastSeenAt: bounds._max.createdAt?.toISOString() ?? null
+    };
+  }
+
+  async deleteOlderThan(cutoff: Date, limit: number) {
+    const expired = await this.db.sellerApiKeyUsage.findMany({
+      where: { createdAt: { lt: cutoff } },
+      orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+      take: limit,
+      select: { id: true }
+    });
+    if (expired.length === 0) {
+      return 0;
+    }
+    const result = await this.db.sellerApiKeyUsage.deleteMany({
+      where: { id: { in: expired.map((row) => row.id) } }
+    });
+    return result.count;
+  }
+}
+
+function mapSellerApiKeyUsage(
+  row: Prisma.SellerApiKeyUsageGetPayload<object>
+): SellerApiKeyUsageRecord {
+  return {
+    id: row.id,
+    sellerId: row.sellerId,
+    keyId: row.keyId,
+    method: row.method,
+    routeTemplate: row.routeTemplate,
+    outcome: row.outcome as SellerApiKeyUsageOutcome,
+    statusCode: row.statusCode,
+    sourceFingerprint: row.sourceFingerprint,
+    createdAt: row.createdAt.toISOString()
+  };
+}
+
 export class PrismaCatalogEventStore implements CatalogEventStore {
   constructor(private readonly db: PrismaClient) {}
 
@@ -643,6 +785,7 @@ export function createCatalogPersistence(config: AppConfig) {
     return {
       sellerStore: new InMemorySellerStore() as SellerStore,
       sellerApiKeyStore: new InMemorySellerApiKeyStore() as SellerApiKeyStore,
+      sellerApiKeyUsageStore: new InMemorySellerApiKeyUsageStore() as SellerApiKeyUsageStore,
       resourceStore: new InMemoryResourceStore() as ResourceStore,
       eventStore: new InMemoryCatalogEventStore() as CatalogEventStore,
       searchDocumentStore: new InMemorySearchDocumentStore() as SearchDocumentStore,
@@ -657,6 +800,7 @@ export function createCatalogPersistence(config: AppConfig) {
   return {
     sellerStore: new PrismaSellerStore(db) as SellerStore,
     sellerApiKeyStore: new PrismaSellerApiKeyStore(db) as SellerApiKeyStore,
+    sellerApiKeyUsageStore: new PrismaSellerApiKeyUsageStore(db) as SellerApiKeyUsageStore,
     resourceStore: new PrismaResourceStore(db) as ResourceStore,
     eventStore: new PrismaCatalogEventStore(db) as CatalogEventStore,
     searchDocumentStore: new PrismaSearchDocumentStore(db) as SearchDocumentStore,

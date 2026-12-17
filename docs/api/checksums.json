@@ -1,35 +1,35 @@
 {
   "release": {
     "version": "0.1.0",
-    "commit": "000ec312cbd726db7e5c5ecadaaa9c835cf1db21",
+    "commit": "2af1063eed5b27c94a7e81638e3451ba65f65a25",
     "x402Version": 2,
     "x402PackageVersion": "2.28.0"
   },
   "algorithm": "sha256",
-  "generatedAt": "2026-11-19T07:21:29.620Z",
+  "generatedAt": "2026-12-17T01:21:35.612Z",
   "artifacts": [
     {
       "name": "openapi.json",
       "path": "docs/api/openapi.json",
-      "checksum": "1c362fd33587449918240414f6693b501a0c677ba7eb7199d000feac558aed63",
-      "bytes": 317745
+      "checksum": "602d08084ab21ad978107bd120db8f2fa4d3c41c0fac2fa0187687ffbe5ddc94",
+      "bytes": 337222
     },
     {
       "name": "openapi.md",
       "path": "docs/api/openapi.md",
-      "checksum": "3f04a74de005719f5a918875e2331160b5b94a14e4079a937a0bb19c9675b73a",
-      "bytes": 13605
+      "checksum": "76734a6d89a386459afc51b3e742665c0d767691abfb81ed81c1618ced7b7dc1",
+      "bytes": 14959
     },
     {
       "name": "conformance.json",
       "path": "docs/api/conformance.json",
-      "checksum": "08cebc198df9e181efa0d27a9d33724438c7ab7a07430aebd53d9d851a432daa",
+      "checksum": "7fac8af098228f5747a4254f7b3c87f24a70d46c066712a7fbd1ba987b100326",
       "bytes": 5011
     },
     {
       "name": "conformance.md",
       "path": "docs/api/conformance.md",
-      "checksum": "6abaa094ae5bbb6910194749d0accfda3a1214a10a3c3e4c85ee0dbbcc66ca3f",
+      "checksum": "c3b06a880054265cb1e0eaf314b10e582cf9eaaf157b97dda6fa5199f4767fec",
       "bytes": 3466
     }
   ]

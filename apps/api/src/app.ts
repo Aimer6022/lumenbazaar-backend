@@ -68,6 +68,7 @@ import {
 import { ResourceService } from "./services/resources.js";
 import { SearchService } from "./services/search.js";
 import { SellerApiKeyService } from "./services/sellerApiKeys.js";
+import { SellerApiKeyUsageService } from "./services/sellerApiKeyUsage.js";
 import { SellerService } from "./services/sellers.js";
 import type { WebhookService } from "./services/webhooks.js";
 import { WebhookEventService } from "./services/webhookEvents.js";
@@ -82,6 +83,7 @@ export type BuildApiAppOptions = {
   receiptService?: ReceiptService;
   sellerService?: SellerService;
   sellerApiKeyService?: SellerApiKeyService;
+  sellerApiKeyUsageService?: SellerApiKeyUsageService;
   webhookService?: WebhookService;
   webhookEventService?: WebhookEventService;
   resourceService?: ResourceService;
@@ -234,8 +236,32 @@ export function buildApiApp(options: BuildApiAppOptions = {}) {
       undefined,
       (sellerId) => sellerService.getSellerStatus(sellerId)
     );
+  const sellerApiKeyUsageService =
+    options.sellerApiKeyUsageService ??
+    new SellerApiKeyUsageService(catalogPersistence.sellerApiKeyUsageStore, {
+      retentionDays: config.sellerApiKeyUsage.retentionDays,
+      // Key the source fingerprint with the configured signing secret when
+      // present so fingerprints are stable across restarts; otherwise the
+      // service generates an ephemeral per-process secret.
+      ...(config.eventStreams.signingSecret === undefined
+        ? {}
+        : { fingerprintSecret: config.eventStreams.signingSecret })
+    });
+  // Retention cleanup for usage audit records: run once at startup and then
+  // periodically. The timer is unref'd and cleared on close so it never
+  // keeps the process (or a test) alive.
+  const runUsageRetentionCleanup = () => {
+    void sellerApiKeyUsageService.cleanupExpired().catch((error: unknown) => {
+      app.log.warn({ err: error }, "seller API key usage retention cleanup failed");
+    });
+  };
+  runUsageRetentionCleanup();
+  const usageRetentionTimer = setInterval(runUsageRetentionCleanup, 6 * 60 * 60 * 1000);
+  usageRetentionTimer.unref();
+  app.addHook("onClose", async () => clearInterval(usageRetentionTimer));
   registerSellerApiKeyAuth(app, {
     sellerApiKeyService,
+    sellerApiKeyUsageService,
     resolveResourceSeller: async (resourceId) => {
       const resource = await resourceService.getResource(resourceId).catch(() => undefined);
       return resource?.sellerId;
@@ -420,7 +446,7 @@ export function buildApiApp(options: BuildApiAppOptions = {}) {
       return resource?.sellerId;
     }
   });
-  registerSellerRoutes(app, { sellerService, sellerApiKeyService });
+  registerSellerRoutes(app, { sellerService, sellerApiKeyService, sellerApiKeyUsageService });
   registerWebhookRoutes(app, {
     ...(options.webhookService === undefined ? {} : { webhookService: options.webhookService }),
     resolveSellerStatus: (sellerId) => sellerService.getSellerStatus(sellerId)
