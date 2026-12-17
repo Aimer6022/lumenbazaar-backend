@@ -14,6 +14,7 @@ import {
   isSupportedNetwork,
   LumenError,
   normalizeLimit,
+  writeOutboxEvent,
   type AppConfig,
   type CatalogEvent,
   type JsonObject,
@@ -37,9 +38,12 @@ import {
   type ResourceIndexingQueue
 } from "./cataloging.js";
 import {
+  bulkResourceConflictError,
+  bulkResourceConflicts,
   InMemoryResourceStore,
   resourceMatchesFilters,
   resourceToMetadata,
+  type BulkSetResourceStatusInput,
   type CreateResourceInput,
   type ListResourceFilters,
   type ResourceMutationOptions,
@@ -494,6 +498,102 @@ export class PrismaResourceStore implements ResourceStore {
         where: { resourceId },
         data: { stale: true }
       });
+    });
+  }
+
+  async bulkSetResourceStatus(input: BulkSetResourceStatusInput) {
+    // One transaction for the whole batch: every identifier is validated
+    // (ownership, eligibility, pinned version) before the first write, and
+    // each write is a conditional UPDATE guarded by the seller and the
+    // version read here. Any conflict — including a concurrent writer
+    // landing between validation and commit — throws and rolls the entire
+    // batch back, so a bulk mutation is all-or-nothing. Identifiers arrive
+    // sorted, which also fixes the row-lock acquisition order across
+    // concurrent batches.
+    return this.db.$transaction(async (tx) => {
+      const rows = await tx.resource.findMany({
+        where: { id: { in: input.resourceIds } }
+      });
+      const existingById = new Map(rows.map((row) => [row.id, mapResource(row)]));
+      const conflicts = bulkResourceConflicts(input, existingById);
+      if (conflicts.length > 0) {
+        throw bulkResourceConflictError(conflicts);
+      }
+
+      const results = [];
+      for (const resourceId of input.resourceIds) {
+        const existing = existingById.get(resourceId)!;
+        if (existing.status === input.status) {
+          results.push({
+            resourceId,
+            outcome: "unchanged" as const,
+            status: existing.status,
+            version: existing.version
+          });
+          continue;
+        }
+
+        const matched = await tx.resource.updateMany({
+          where: { id: resourceId, sellerId: input.sellerId, version: existing.version },
+          data: { status: input.status, version: { increment: 1 } }
+        });
+        if (matched.count === 0) {
+          const fresh = await tx.resource.findUnique({ where: { id: resourceId } });
+          throw bulkResourceConflictError([
+            fresh === null || fresh.sellerId !== input.sellerId
+              ? { resourceId, reason: "not_found" }
+              : {
+                  resourceId,
+                  reason: "version_conflict",
+                  expectedVersion: input.expectedVersions[resourceId] ?? existing.version,
+                  currentVersion: fresh.version
+                }
+          ]);
+        }
+
+        const resource = mapResource(
+          await tx.resource.findUniqueOrThrow({ where: { id: resourceId } })
+        );
+        const version = await tx.resourceVersion.create({
+          data: {
+            resourceId,
+            version: resource.version,
+            metadata: json(resourceToMetadata(resource))
+          }
+        });
+        // Search indexing through the existing durable path, inside the same
+        // transaction as the status change: the search document is marked
+        // stale (as a single-resource update does) and a resource.indexed
+        // outbox event is written for the relay, so neither can be lost if
+        // the process dies after commit. The service additionally queues the
+        // indexing job for the new version, as it does for single updates.
+        await tx.searchDocument.updateMany({
+          where: { resourceId },
+          data: { stale: true }
+        });
+        await writeOutboxEvent(tx, {
+          aggregateType: "resource",
+          aggregateId: resourceId,
+          eventType: "resource.indexed",
+          payload: {
+            resourceId,
+            versionId: version.id,
+            sellerId: input.sellerId
+          }
+        });
+        await appendPrivilegedAudit(tx, "resource.bulk_status_update", resourceId, {
+          actorId: input.sellerId,
+          actorType: "seller",
+          reason: "resource.status_change"
+        });
+        results.push({
+          resourceId,
+          outcome: "updated" as const,
+          status: resource.status,
+          version: resource.version
+        });
+      }
+      return results;
     });
   }
 }

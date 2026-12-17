@@ -75,6 +75,136 @@ export type CreateResourceInput = z.output<typeof createResourceSchema>;
 export type UpdateResourceInput = z.output<typeof updateResourceSchema>;
 export type ListResourceFilters = z.output<typeof listResourcesSchema>;
 
+/** Hard bound on one bulk mutation request, before duplicate normalization. */
+export const maxBulkResourceMutations = 50;
+
+export const resourceStatusSchema = z.enum(["draft", "active", "inactive"]);
+export type ResourceStatus = z.output<typeof resourceStatusSchema>;
+
+/**
+ * One bounded, all-or-nothing status change over resources the calling
+ * seller owns. `expectedVersions` optionally pins the optimistic-concurrency
+ * precondition per resource, exactly as the single-resource mutations do;
+ * identifiers without a pinned version are still compare-and-swapped against
+ * the version read inside the transaction. Unknown fields and unsupported
+ * mutation types fail closed.
+ */
+export const bulkResourceMutationSchema = z
+  .object({
+    resourceIds: z.array(z.string().trim().min(1).max(128)).min(1).max(maxBulkResourceMutations),
+    mutation: z
+      .object({
+        type: z.literal("set_status"),
+        status: resourceStatusSchema
+      })
+      .strict(),
+    expectedVersions: z
+      .record(z.string().trim().min(1).max(128), z.number().int().positive())
+      .refine((versions) => Object.keys(versions).length <= maxBulkResourceMutations, {
+        message: `expectedVersions must contain at most ${maxBulkResourceMutations} entries.`
+      })
+      .optional()
+  })
+  .strict();
+
+export type BulkResourceMutationInput = z.output<typeof bulkResourceMutationSchema>;
+
+/**
+ * Per-item reason a bulk mutation was rejected. `not_found` deliberately
+ * covers both unknown identifiers and resources owned by another seller, so
+ * a conflict never reveals whether another seller's resource exists, who
+ * owns it, or what state it is in.
+ */
+export type BulkResourceConflictReason = "not_found" | "version_conflict" | "ineligible_state";
+
+export type BulkResourceConflict = {
+  resourceId: string;
+  reason: BulkResourceConflictReason;
+  /** Present only for the caller's own resource on a version conflict. */
+  expectedVersion?: number;
+  currentVersion?: number;
+};
+
+export type BulkResourceMutationItemResult = {
+  resourceId: string;
+  outcome: "updated" | "unchanged";
+  status: ResourceStatus;
+  version: number;
+};
+
+export type BulkResourceMutationResult = {
+  mutation: BulkResourceMutationInput["mutation"];
+  /** One outcome per normalized identifier, in sorted identifier order. */
+  results: BulkResourceMutationItemResult[];
+  duplicatesRemoved: number;
+};
+
+/** Store-level input: identifiers already normalized (unique, sorted). */
+export type BulkSetResourceStatusInput = {
+  sellerId: string;
+  resourceIds: string[];
+  status: ResourceStatus;
+  expectedVersions: Record<string, number>;
+};
+
+/**
+ * Normalize bulk identifiers deterministically: duplicates collapse to one
+ * entry and the survivors are sorted, so processing order, conflict order,
+ * and result order never depend on the order the caller sent.
+ */
+export function normalizeBulkResourceIds(resourceIds: string[]): {
+  resourceIds: string[];
+  duplicatesRemoved: number;
+} {
+  const unique = [...new Set(resourceIds)].sort((left, right) => left.localeCompare(right));
+  return { resourceIds: unique, duplicatesRemoved: resourceIds.length - unique.length };
+}
+
+/**
+ * Shared eligibility/conflict classification for both stores, so the
+ * in-memory and Prisma paths reject exactly the same batches. Returns every
+ * conflict in the (already sorted) identifier order; an empty list means the
+ * whole batch may commit.
+ */
+export function bulkResourceConflicts(
+  input: BulkSetResourceStatusInput,
+  existingById: ReadonlyMap<string, Resource>
+): BulkResourceConflict[] {
+  const conflicts: BulkResourceConflict[] = [];
+  for (const resourceId of input.resourceIds) {
+    const existing = existingById.get(resourceId);
+    if (existing === undefined || existing.sellerId !== input.sellerId) {
+      conflicts.push({ resourceId, reason: "not_found" });
+      continue;
+    }
+    if (
+      (existing.deletedAt !== null && existing.deletedAt !== undefined) ||
+      (existing.purgedAt !== null && existing.purgedAt !== undefined)
+    ) {
+      conflicts.push({ resourceId, reason: "ineligible_state" });
+      continue;
+    }
+    const expectedVersion = input.expectedVersions[resourceId];
+    if (expectedVersion !== undefined && expectedVersion !== existing.version) {
+      conflicts.push({
+        resourceId,
+        reason: "version_conflict",
+        expectedVersion,
+        currentVersion: existing.version
+      });
+    }
+  }
+  return conflicts;
+}
+
+export function bulkResourceConflictError(conflicts: BulkResourceConflict[]): LumenError {
+  return new LumenError(
+    "CONFLICT",
+    "Bulk resource mutation was not applied; no resource was changed.",
+    { details: { conflicts } }
+  );
+}
+
 export type ResourceMutationOptions = {
   /**
    * Optimistic-concurrency precondition: the resource `version` the caller
@@ -112,14 +242,18 @@ export type ResourceStore = {
     deletedBy: string,
     options: ResourceMutationOptions
   ) => Promise<Resource>;
-  restoreResource: (
-    resourceId: string,
-    options: ResourceMutationOptions
-  ) => Promise<Resource>;
-  listExpiredResources: (
-    limit: number
-  ) => Promise<Array<{ id: string; restoreDeadline: Date }>>;
+  restoreResource: (resourceId: string, options: ResourceMutationOptions) => Promise<Resource>;
+  listExpiredResources: (limit: number) => Promise<Array<{ id: string; restoreDeadline: Date }>>;
   purgeResource: (resourceId: string) => Promise<void>;
+  /**
+   * Apply one status change to every listed resource, or to none of them.
+   * Ownership, eligibility, and pinned versions are validated for the whole
+   * batch before any write commits; any conflict rejects the batch with a
+   * CONFLICT error carrying the structured per-item conflicts.
+   */
+  bulkSetResourceStatus: (
+    input: BulkSetResourceStatusInput
+  ) => Promise<BulkResourceMutationItemResult[]>;
 };
 
 export type ResourceFingerprintService = {
@@ -465,6 +599,62 @@ export class InMemoryResourceStore implements ResourceStore {
     this.resources.set(resourceId, tombstoned);
   }
 
+  async bulkSetResourceStatus(input: BulkSetResourceStatusInput) {
+    // Validate the whole batch and apply it in one synchronous section, with
+    // no await between the checks and the writes, so no concurrent writer can
+    // interleave: either every item commits or none does, mirroring the
+    // Prisma store's single transaction.
+    const existingById = new Map<string, Resource>();
+    for (const resourceId of input.resourceIds) {
+      const existing = this.resources.get(resourceId);
+      if (existing !== undefined) {
+        existingById.set(resourceId, existing);
+      }
+    }
+    const conflicts = bulkResourceConflicts(input, existingById);
+    if (conflicts.length > 0) {
+      throw bulkResourceConflictError(conflicts);
+    }
+
+    const now = new Date().toISOString();
+    const results: BulkResourceMutationItemResult[] = [];
+    const changed: Resource[] = [];
+    for (const resourceId of input.resourceIds) {
+      const existing = existingById.get(resourceId)!;
+      if (existing.status === input.status) {
+        results.push({
+          resourceId,
+          outcome: "unchanged",
+          status: existing.status,
+          version: existing.version
+        });
+        continue;
+      }
+      const updated: Resource = {
+        ...existing,
+        status: input.status,
+        version: existing.version + 1,
+        updatedAt: now
+      };
+      this.resources.set(resourceId, updated);
+      changed.push(updated);
+      results.push({
+        resourceId,
+        outcome: "updated",
+        status: updated.status,
+        version: updated.version
+      });
+    }
+
+    // Version rows are appended after the atomic section; each records the
+    // status the batch committed, as a single-resource update would.
+    for (const resource of changed) {
+      await this.createVersion(resource, resourceToMetadata(resource));
+    }
+    return results;
+  }
+}
+
 export class ResourceService {
   constructor(
     private readonly config: AppConfig,
@@ -586,6 +776,101 @@ export class ResourceService {
     const updated = await this.store.updateResource(resourceId, normalized, { expectedVersion });
     await this.queueLatestVersion(updated.id);
     return updated;
+  }
+
+  /**
+   * Apply one bounded status change to multiple resources the calling seller
+   * owns, all-or-nothing. Unlike the single-resource mutations, a seller
+   * identity is mandatory here: without one, ownership of the batch cannot
+   * be established, so the request fails closed instead of falling back to
+   * the unauthenticated testnet behaviour. The store validates ownership,
+   * eligibility, and pinned versions for the whole batch inside its
+   * transaction before committing any item; a rejected batch changes
+   * nothing and reports structured per-item conflicts that never reveal
+   * another seller's resources.
+   */
+  async bulkMutateResources(
+    input: unknown,
+    sellerContext?: { sellerId: string; auditable: boolean }
+  ): Promise<BulkResourceMutationResult> {
+    if (sellerContext?.auditable !== true) {
+      throw new LumenError(
+        "UNAUTHORIZED",
+        "A seller API key is required for bulk resource mutations."
+      );
+    }
+    const request = bulkResourceMutationSchema.parse(input);
+    const normalized = normalizeBulkResourceIds(request.resourceIds);
+    const expectedVersions = request.expectedVersions ?? {};
+    const unknownVersionIds = Object.keys(expectedVersions)
+      .filter((resourceId) => !normalized.resourceIds.includes(resourceId))
+      .sort((left, right) => left.localeCompare(right));
+    if (unknownVersionIds.length > 0) {
+      throw new LumenError(
+        "VALIDATION_FAILED",
+        "expectedVersions must only pin versions for identifiers in resourceIds.",
+        { details: { resourceIds: unknownVersionIds } }
+      );
+    }
+
+    await this.sellerService.requireActiveSeller(sellerContext.sellerId, "write");
+
+    let results: BulkResourceMutationItemResult[];
+    try {
+      results = await this.store.bulkSetResourceStatus({
+        sellerId: sellerContext.sellerId,
+        resourceIds: normalized.resourceIds,
+        status: request.mutation.status,
+        expectedVersions
+      });
+    } catch (error) {
+      if (error instanceof LumenError && error.code === "CONFLICT") {
+        await this.auditLogService?.record({
+          action: "resource.bulk_mutation_rejected",
+          actorType: "seller",
+          actorId: sellerContext.sellerId,
+          targetType: "resource",
+          targetId: undefined,
+          metadata: {
+            status: request.mutation.status,
+            resourceIds: normalized.resourceIds,
+            conflicts: error.details?.conflicts ?? []
+          }
+        });
+      }
+      throw error;
+    }
+
+    // Search indexing follows the same durable path as a single-resource
+    // update: the store marks each changed resource's search document stale
+    // inside its transaction, and the new version is queued for indexing
+    // here. Unchanged resources keep their version and are not requeued.
+    for (const result of results) {
+      if (result.outcome === "updated") {
+        await this.queueLatestVersion(result.resourceId);
+      }
+    }
+
+    await this.auditLogService?.record({
+      action: "resource.bulk_status_update",
+      actorType: "seller",
+      actorId: sellerContext.sellerId,
+      targetType: "resource",
+      targetId: undefined,
+      metadata: {
+        status: request.mutation.status,
+        resourceIds: normalized.resourceIds,
+        updated: results.filter((result) => result.outcome === "updated").length,
+        unchanged: results.filter((result) => result.outcome === "unchanged").length,
+        duplicatesRemoved: normalized.duplicatesRemoved
+      }
+    });
+
+    return {
+      mutation: request.mutation,
+      results,
+      duplicatesRemoved: normalized.duplicatesRemoved
+    };
   }
 
   async deleteResource(

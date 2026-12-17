@@ -23,6 +23,17 @@ export function registerResourceRoutes(app: FastifyInstance, options: ResourceRo
     )
   );
 
+  // Registered before the parameterized routes so the literal segment is
+  // never captured as a resource id. Authorization-specific: the batch is
+  // scoped to the calling seller, so it is never given a shared validator.
+  app.post("/v1/resources/bulk-mutations", async (request, reply) => {
+    applyPrivateNoStore(reply);
+    return options.resourceService.bulkMutateResources(
+      parseBody(request, z.unknown()),
+      getSellerContext(request)
+    );
+  });
+
   app.get("/v1/resources/:id", async (request, reply) => {
     const params = parseParams(request, z.object({ id: z.string().min(1) }));
     return sendConditionalGet(request, reply, await options.resourceService.getResource(params.id));
@@ -77,11 +88,9 @@ export function registerResourceRoutes(app: FastifyInstance, options: ResourceRo
 
   app.post("/v1/resources/:id/restore", async (request) => {
     const params = parseParams(request, z.object({ id: z.string().min(1) }));
-    return options.resourceService.restoreResource(
-      params.id,
-      getSellerContext(request),
-      { expectedVersion: parseIfMatchHeader(request) }
-    );
+    return options.resourceService.restoreResource(params.id, getSellerContext(request), {
+      expectedVersion: parseIfMatchHeader(request)
+    });
   });
 
   // Authorization-specific: seller-scoped list, never a shared/public validator.

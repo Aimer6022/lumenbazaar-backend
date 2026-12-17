@@ -72,6 +72,13 @@ export function registerSellerApiKeyAuth(app: FastifyInstance, options: SellerAp
       return;
     }
 
+    if (route === "/v1/resources/bulk-mutations" && method === "POST") {
+      // Ownership of every identifier in the batch is validated inside the
+      // bulk mutation transaction; the hook only enforces the write scope.
+      requireScope(principal, "resources:write");
+      return;
+    }
+
     if (route === "/v1/resources/:id" && (method === "PATCH" || method === "DELETE")) {
       requireScope(principal, "resources:write");
       await requireResourceOwnership(request, principal, options);

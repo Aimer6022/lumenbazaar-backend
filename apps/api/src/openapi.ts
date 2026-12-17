@@ -414,6 +414,68 @@ const rollbackResourceResponse: SchemaObject = {
   }
 };
 
+const bulkResourceMutationRequest: SchemaObject = {
+  type: "object",
+  additionalProperties: false,
+  required: ["resourceIds", "mutation"],
+  description:
+    "One bounded status change applied to resources the calling seller owns, all-or-nothing. Ownership, eligibility, and pinned expected versions are validated for the whole batch before commit. Duplicate identifiers are normalized (deduplicated and sorted) before processing. A seller API key with the resources:write scope is required. On rejection nothing changes and error.details.conflicts lists each conflicting identifier with reason not_found (unknown identifiers and other sellers' resources, indistinguishably), version_conflict, or ineligible_state. Changed resources are versioned and queued for search reindexing through the durable indexing path.",
+  properties: {
+    resourceIds: {
+      type: "array",
+      minItems: 1,
+      maxItems: 50,
+      items: { type: "string", minLength: 1, maxLength: 128 }
+    },
+    mutation: {
+      type: "object",
+      additionalProperties: false,
+      required: ["type", "status"],
+      properties: {
+        type: { type: "string", enum: ["set_status"] },
+        status: { type: "string", enum: ["draft", "active", "inactive"] }
+      }
+    },
+    expectedVersions: {
+      type: "object",
+      maxProperties: 50,
+      description:
+        "Optional optimistic-concurrency precondition per resource identifier: the version read. Identifiers not listed are still compare-and-swapped against the version read inside the transaction. Keys must appear in resourceIds.",
+      additionalProperties: { type: "integer", minimum: 1 }
+    }
+  }
+};
+
+const bulkResourceMutationResponse: SchemaObject = {
+  type: "object",
+  required: ["mutation", "results", "duplicatesRemoved"],
+  properties: {
+    mutation: {
+      type: "object",
+      required: ["type", "status"],
+      properties: {
+        type: { type: "string", enum: ["set_status"] },
+        status: { type: "string", enum: ["draft", "active", "inactive"] }
+      }
+    },
+    results: {
+      type: "array",
+      description: "One deterministic outcome per normalized identifier, in sorted order.",
+      items: {
+        type: "object",
+        required: ["resourceId", "outcome", "status", "version"],
+        properties: {
+          resourceId: { type: "string" },
+          outcome: { type: "string", enum: ["updated", "unchanged"] },
+          status: { type: "string", enum: ["draft", "active", "inactive"] },
+          version: { type: "integer", minimum: 1 }
+        }
+      }
+    },
+    duplicatesRemoved: { type: "integer", minimum: 0 }
+  }
+};
+
 const paymentRequirements: SchemaObject = {
   type: "object",
   additionalProperties: false,
@@ -1060,6 +1122,17 @@ export const apiRouteContracts: RouteContract[] = [
     tags: ["resources"],
     requestBody: resource,
     response: resource
+  },
+  {
+    method: "post",
+    path: "/v1/resources/bulk-mutations",
+    operationId: "bulkMutateResources",
+    summary:
+      "Apply one bounded status change to up to 50 owned resources, all-or-nothing. A rejected batch changes nothing and returns 409 CONFLICT with per-item conflicts in error.details.conflicts.",
+    tags: ["resources"],
+    privateResponse: true,
+    requestBody: bulkResourceMutationRequest,
+    response: bulkResourceMutationResponse
   },
   {
     method: "get",
