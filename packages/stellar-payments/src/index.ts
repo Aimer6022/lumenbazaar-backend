@@ -15,6 +15,8 @@ export * from "./paymentPayload.js";
 export * from "./settlementFeeCeiling.js";
 export * from "./paymentPersistence.js";
 export * from "./paymentSession.js";
+export * from "./paymentStateTransitionAudit.js";
+export * from "./prismaPaymentStateTransitionAuditStore.js";
 export * from "./receipt.js";
 export * from "./receiptStore.js";
 export * from "./receiptVerification.js";
