@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
+import { resetTransactionRetryMetrics, runWithTransactionRetry } from "@lumenbazaar/shared";
+
 import { createMetricsService, type MetricsService } from "./metrics.js";
 import { type ResourceService } from "./resources.js";
 import { SearchService } from "./search.js";
@@ -76,5 +78,24 @@ describe("MetricsService", () => {
     await searchService.search({ q: "weather" });
 
     expect(metrics.observeSearchLatency).toHaveBeenCalledWith(expect.any(Number));
+  });
+
+  it("exports database transaction retry counters", async () => {
+    resetTransactionRetryMetrics();
+    await expect(
+      runWithTransactionRetry(
+        { operation: "test.metrics_export", maxAttempts: 1, sleep: async () => undefined },
+        async () => {
+          throw Object.assign(new Error("deadlock detected"), { code: "40P01" });
+        }
+      )
+    ).rejects.toMatchObject({ code: "INTERNAL_ERROR" });
+
+    const output = await createMetricsService().collect();
+
+    expect(output).toContain(
+      'lumenbazaar_db_transaction_retries_total{operation="test.metrics_export",conflict="deadlock",outcome="exhausted"} 1'
+    );
+    resetTransactionRetryMetrics();
   });
 });

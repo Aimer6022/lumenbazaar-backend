@@ -4,7 +4,13 @@ import { type PrismaClient } from "@prisma/client";
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { type Job, type Queue } from "bullmq";
 
-import { type AppConfig, getPrismaClient, redactSensitiveText } from "@lumenbazaar/shared";
+import {
+  type AppConfig,
+  getPrismaClient,
+  redactSensitiveText,
+  runTransactionWithRetry,
+  runWithTransactionRetry
+} from "@lumenbazaar/shared";
 import { createHorizonClient } from "@lumenbazaar/stellar-payments";
 
 import { enqueueSettlementConfirmation } from "../jobQueue.js";
@@ -76,26 +82,30 @@ export async function handleSettlementConfirmation(
   const transactionHash = settlement?.transactionHash ?? job.data.transactionHash;
   if (settlement === null || transactionHash === null || transactionHash === undefined) {
     const reason = "No submitted transaction evidence is available; manual review is required.";
-    await db.$transaction([
-      db.paymentAttempt.update({
-        where: { id: attempt.id },
-        data: {
-          status: "failed",
-          failureCode: "SETTLEMENT_FAILED",
-          failureReason: reason
-        }
-      }),
-      db.auditLog.create({
-        data: {
-          correlationId: attempt.correlationId,
-          actorType: "system",
-          action: "settlement.reconciliation.needs_review",
-          targetType: "payment_attempt",
-          targetId: attempt.id,
-          metadata: { reason: "missing_transaction_evidence" }
-        }
-      })
-    ]);
+    await runWithTransactionRetry(
+      { operation: "settlement.reconciliation_needs_review", idempotencyKey: attempt.id },
+      async () =>
+        db.$transaction([
+          db.paymentAttempt.update({
+            where: { id: attempt.id },
+            data: {
+              status: "failed",
+              failureCode: "SETTLEMENT_FAILED",
+              failureReason: reason
+            }
+          }),
+          db.auditLog.create({
+            data: {
+              correlationId: attempt.correlationId,
+              actorType: "system",
+              action: "settlement.reconciliation.needs_review",
+              targetType: "payment_attempt",
+              targetId: attempt.id,
+              metadata: { reason: "missing_transaction_evidence" }
+            }
+          })
+        ])
+    );
     await job.log(reason);
     return;
   }
@@ -186,69 +196,73 @@ export async function handleSettlementConfirmation(
       "utf8"
     )
     .digest("hex");
-  await db.$transaction(async (tx) => {
-    await tx.settlement.update({
-      where: { id: settlement.id },
-      data: {
-        status: "confirmed",
-        ledger: state.ledger,
-        settledAt,
-        reconciliationState: "reconciled",
-        reconciliationReason: null,
-        reconciliationAttempts: { increment: 1 },
-        lastReconciledAt: settledAt
-      }
-    });
-    await tx.paymentAttempt.update({
-      where: { id: attempt.id },
-      data: { status: "confirmed", failureCode: null, failureReason: null }
-    });
-    await tx.receipt.upsert({
-      where: { paymentAttemptId: attempt.id },
-      create: {
-        id: `receipt_${randomUUID().replaceAll("-", "").slice(0, 24)}`,
-        correlationId: attempt.correlationId,
-        paymentAttemptId: attempt.id,
-        resourceId: attempt.resourceId,
-        sellerId: attempt.sellerId,
-        transactionHash,
-        ledger: state.ledger,
-        network: attempt.network,
-        amount: attempt.amount,
-        assetCode: attempt.assetCode,
-        assetIssuer: attempt.assetIssuer,
-        status: "finalized",
-        settledAt,
-        failureCode: null,
-        failureReason: null,
-        evidenceHash
-      },
-      update: {
-        transactionHash,
-        ledger: state.ledger,
-        status: "finalized",
-        settledAt,
-        failureCode: null,
-        failureReason: null,
-        evidenceHash
-      }
-    });
-    await tx.auditLog.create({
-      data: {
-        correlationId: attempt.correlationId,
-        actorType: "system",
-        action: "settlement.reconciliation.confirmed",
-        targetType: "settlement",
-        targetId: settlement.id,
-        metadata: {
+  await runTransactionWithRetry(
+    db,
+    { operation: "settlement.reconciliation_confirmed", idempotencyKey: attempt.id },
+    async (tx) => {
+      await tx.settlement.update({
+        where: { id: settlement.id },
+        data: {
+          status: "confirmed",
           ledger: state.ledger,
-          network: settlement.network,
-          paymentAttemptId: attempt.id,
-          transactionHash
+          settledAt,
+          reconciliationState: "reconciled",
+          reconciliationReason: null,
+          reconciliationAttempts: { increment: 1 },
+          lastReconciledAt: settledAt
         }
-      }
-    });
-  });
+      });
+      await tx.paymentAttempt.update({
+        where: { id: attempt.id },
+        data: { status: "confirmed", failureCode: null, failureReason: null }
+      });
+      await tx.receipt.upsert({
+        where: { paymentAttemptId: attempt.id },
+        create: {
+          id: `receipt_${randomUUID().replaceAll("-", "").slice(0, 24)}`,
+          correlationId: attempt.correlationId,
+          paymentAttemptId: attempt.id,
+          resourceId: attempt.resourceId,
+          sellerId: attempt.sellerId,
+          transactionHash,
+          ledger: state.ledger,
+          network: attempt.network,
+          amount: attempt.amount,
+          assetCode: attempt.assetCode,
+          assetIssuer: attempt.assetIssuer,
+          status: "finalized",
+          settledAt,
+          failureCode: null,
+          failureReason: null,
+          evidenceHash
+        },
+        update: {
+          transactionHash,
+          ledger: state.ledger,
+          status: "finalized",
+          settledAt,
+          failureCode: null,
+          failureReason: null,
+          evidenceHash
+        }
+      });
+      await tx.auditLog.create({
+        data: {
+          correlationId: attempt.correlationId,
+          actorType: "system",
+          action: "settlement.reconciliation.confirmed",
+          targetType: "settlement",
+          targetId: settlement.id,
+          metadata: {
+            ledger: state.ledger,
+            network: settlement.network,
+            paymentAttemptId: attempt.id,
+            transactionHash
+          }
+        }
+      });
+    }
+  );
   await job.log(`Settlement ${settlement.id} reconciled in ledger ${state.ledger}.`);
 }
 
@@ -277,22 +291,26 @@ export async function markReconciliationDeadLetter(
   });
 
   if (attempt !== null) {
-    await db.$transaction([
-      db.paymentAttempt.update({
-        where: { id: data.paymentAttemptId },
-        data: { status: "failed", failureCode: "SETTLEMENT_FAILED", failureReason: reason }
-      }),
-      db.auditLog.create({
-        data: {
-          correlationId: attempt.correlationId,
-          actorType: "system",
-          action: "settlement.reconciliation.needs_review",
-          targetType: "payment_attempt",
-          targetId: attempt.id,
-          metadata: { reason }
-        }
-      })
-    ]);
+    await runWithTransactionRetry(
+      { operation: "settlement.reconciliation_dead_letter", idempotencyKey: data.paymentAttemptId },
+      async () =>
+        db.$transaction([
+          db.paymentAttempt.update({
+            where: { id: data.paymentAttemptId },
+            data: { status: "failed", failureCode: "SETTLEMENT_FAILED", failureReason: reason }
+          }),
+          db.auditLog.create({
+            data: {
+              correlationId: attempt.correlationId,
+              actorType: "system",
+              action: "settlement.reconciliation.needs_review",
+              targetType: "payment_attempt",
+              targetId: attempt.id,
+              metadata: { reason }
+            }
+          })
+        ])
+    );
   }
 }
 
@@ -402,32 +420,36 @@ async function recordNeedsReview(
   if (attempt === null) {
     return;
   }
-  await db.$transaction([
-    db.settlement.update({
-      where: { id: settlementId },
-      data: {
-        status: "failed",
-        reconciliationState: "needs_review",
-        reconciliationReason: reason,
-        reconciliationAttempts: { increment: 1 },
-        lastReconciledAt: new Date()
-      }
-    }),
-    db.paymentAttempt.update({
-      where: { id: paymentAttemptId },
-      data: { status: "failed", failureCode: "SETTLEMENT_FAILED", failureReason: reason }
-    }),
-    db.auditLog.create({
-      data: {
-        correlationId: attempt.correlationId,
-        actorType: "system",
-        action: "settlement.reconciliation.needs_review",
-        targetType: "settlement",
-        targetId: settlementId,
-        metadata: { paymentAttemptId, reason }
-      }
-    })
-  ]);
+  await runWithTransactionRetry(
+    { operation: "settlement.record_needs_review", idempotencyKey: paymentAttemptId },
+    async () =>
+      db.$transaction([
+        db.settlement.update({
+          where: { id: settlementId },
+          data: {
+            status: "failed",
+            reconciliationState: "needs_review",
+            reconciliationReason: reason,
+            reconciliationAttempts: { increment: 1 },
+            lastReconciledAt: new Date()
+          }
+        }),
+        db.paymentAttempt.update({
+          where: { id: paymentAttemptId },
+          data: { status: "failed", failureCode: "SETTLEMENT_FAILED", failureReason: reason }
+        }),
+        db.auditLog.create({
+          data: {
+            correlationId: attempt.correlationId,
+            actorType: "system",
+            action: "settlement.reconciliation.needs_review",
+            targetType: "settlement",
+            targetId: settlementId,
+            metadata: { paymentAttemptId, reason }
+          }
+        })
+      ])
+  );
 }
 
 export function isNotFound(error: unknown) {

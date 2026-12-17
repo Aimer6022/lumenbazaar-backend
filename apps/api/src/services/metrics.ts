@@ -1,5 +1,7 @@
 import { Counter, Gauge, Histogram, Registry } from "prom-client";
 
+import { getTransactionRetryMetrics } from "@lumenbazaar/shared";
+
 export const knownQueues = [
   "settlement-confirmation",
   "resource-indexing",
@@ -140,6 +142,14 @@ export function createMetricsService(): MetricsService {
     labelNames: ["network"] as const,
     registers: [registry]
   });
+  // Mirrors the shared transaction-retry counters at collect time; labels
+  // are bounded by the retry policy (operation, conflict kind, outcome).
+  const transactionRetries = new Gauge({
+    name: "lumenbazaar_db_transaction_retries_total",
+    help: "Database transaction conflict retries and exhaustions by operation, conflict, and outcome.",
+    labelNames: ["operation", "conflict", "outcome"] as const,
+    registers: [registry]
+  });
 
   for (const queue of knownQueues) {
     queueDepth.set({ queue }, 0);
@@ -148,6 +158,12 @@ export function createMetricsService(): MetricsService {
   return {
     async collect() {
       uptime.set(process.uptime());
+      for (const metric of getTransactionRetryMetrics()) {
+        transactionRetries.set(
+          { operation: metric.operation, conflict: metric.conflict, outcome: metric.outcome },
+          metric.count
+        );
+      }
       return registry.metrics();
     },
     observeVerifyLatency(network, durationMs) {

@@ -14,6 +14,7 @@ import {
   LumenError,
   normalizeLimit,
   normalizeSellerApiKeyScopes,
+  runTransactionWithRetry,
   type AppConfig,
   type CatalogEvent,
   type JsonObject,
@@ -108,17 +109,21 @@ export class PrismaSellerStore implements SellerStore {
 
   async markDomainVerified(sellerId: string, domain: string) {
     const verifiedAt = new Date();
-    return this.db.$transaction(async (tx) => {
-      const seller = await tx.seller.update({
-        where: { id: sellerId, domain },
-        data: { domainVerifiedAt: verifiedAt }
-      });
-      await tx.sellerDomain.updateMany({
-        where: { sellerId, domain },
-        data: { verifiedAt }
-      });
-      return mapSeller(seller);
-    });
+    return runTransactionWithRetry(
+      this.db,
+      { operation: "seller.mark_domain_verified" },
+      async (tx) => {
+        const seller = await tx.seller.update({
+          where: { id: sellerId, domain },
+          data: { domainVerifiedAt: verifiedAt }
+        });
+        await tx.sellerDomain.updateMany({
+          where: { sellerId, domain },
+          data: { verifiedAt }
+        });
+        return mapSeller(seller);
+      }
+    );
   }
 
   async setSellerStatus(sellerId: string, status: SellerStatus, reason?: string) {
@@ -138,7 +143,7 @@ export class PrismaResourceStore implements ResourceStore {
   constructor(private readonly db: PrismaClient) {}
 
   async createResource(input: CreateResourceInput) {
-    return this.db.$transaction(async (tx) => {
+    return runTransactionWithRetry(this.db, { operation: "resource.create" }, async (tx) => {
       const resource = mapResource(await tx.resource.create({ data: resourceCreateData(input) }));
       await tx.resourceVersion.create({
         data: { resourceId: resource.id, version: 1, metadata: json(resourceToMetadata(resource)) }
@@ -159,7 +164,7 @@ export class PrismaResourceStore implements ResourceStore {
     input: UpdateResourceInput,
     options: ResourceMutationOptions
   ) {
-    return this.db.$transaction(async (tx) => {
+    return runTransactionWithRetry(this.db, { operation: "resource.update" }, async (tx) => {
       const current = await tx.resource.findUnique({ where: { id: resourceId } });
       if (current === null) {
         throw new LumenError("RESOURCE_NOT_FOUND", "Resource was not found.");
@@ -278,7 +283,7 @@ export class PrismaResourceStore implements ResourceStore {
     metadata: JsonObject,
     options: ResourceMutationOptions
   ) {
-    return this.db.$transaction(async (tx) => {
+    return runTransactionWithRetry(this.db, { operation: "resource.rollback" }, async (tx) => {
       const current = await tx.resource.findUnique({ where: { id: resourceId } });
       if (current === null) {
         throw new LumenError("RESOURCE_NOT_FOUND", "Resource was not found.");
@@ -348,7 +353,7 @@ export class PrismaResourceStore implements ResourceStore {
     deletedBy: string,
     options: ResourceMutationOptions
   ) {
-    return this.db.$transaction(async (tx) => {
+    return runTransactionWithRetry(this.db, { operation: "resource.soft_delete" }, async (tx) => {
       const current = await tx.resource.findUnique({ where: { id: resourceId } });
       if (current === null) {
         throw new LumenError("RESOURCE_NOT_FOUND", "Resource was not found.");
@@ -392,7 +397,7 @@ export class PrismaResourceStore implements ResourceStore {
   }
 
   async restoreResource(resourceId: string, options: ResourceMutationOptions) {
-    return this.db.$transaction(async (tx) => {
+    return runTransactionWithRetry(this.db, { operation: "resource.restore" }, async (tx) => {
       const current = await tx.resource.findUnique({ where: { id: resourceId } });
       if (current === null) {
         throw new LumenError("RESOURCE_NOT_FOUND", "Resource was not found.");
@@ -473,7 +478,7 @@ export class PrismaResourceStore implements ResourceStore {
   }
 
   async purgeResource(resourceId: string) {
-    await this.db.$transaction(async (tx) => {
+    await runTransactionWithRetry(this.db, { operation: "resource.purge" }, async (tx) => {
       const resource = await tx.resource.findUnique({ where: { id: resourceId } });
       if (resource === null || resource.purgedAt !== null) {
         return; // Already purged or never existed
