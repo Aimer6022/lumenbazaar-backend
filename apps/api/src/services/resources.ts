@@ -260,6 +260,7 @@ export type ResourceStore = {
   bulkSetResourceStatus: (
     input: BulkSetResourceStatusInput
   ) => Promise<BulkResourceMutationItemResult[]>;
+  /**
    * Reviewer-only moderation transition into `quarantined`, remembering the
    * prior status. Rejects when already quarantined, deleted, or purged.
    */
@@ -613,7 +614,6 @@ export class InMemoryResourceStore implements ResourceStore {
 
     this.resources.set(resourceId, tombstoned);
   }
-}
 
   async bulkSetResourceStatus(input: BulkSetResourceStatusInput) {
     // Validate the whole batch and apply it in one synchronous section, with
@@ -669,7 +669,6 @@ export class InMemoryResourceStore implements ResourceStore {
     }
     return results;
   }
-}
 
   async quarantineResource(resourceId: string, reasonCode: string) {
     return this.quarantineResourceSync(resourceId, reasonCode);

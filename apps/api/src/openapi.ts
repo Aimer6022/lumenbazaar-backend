@@ -526,6 +526,40 @@ const bulkResourceMutationRequest: SchemaObject = {
       description:
         "Optional optimistic-concurrency precondition per resource identifier: the version read. Identifiers not listed are still compare-and-swapped against the version read inside the transaction. Keys must appear in resourceIds.",
       additionalProperties: { type: "integer", minimum: 1 }
+    }
+  }
+};
+
+const bulkResourceMutationResponse: SchemaObject = {
+  type: "object",
+  required: ["mutation", "results", "duplicatesRemoved"],
+  properties: {
+    mutation: {
+      type: "object",
+      required: ["type", "status"],
+      properties: {
+        type: { type: "string", enum: ["set_status"] },
+        status: { type: "string", enum: ["draft", "active", "inactive"] }
+      }
+    },
+    results: {
+      type: "array",
+      description: "One deterministic outcome per normalized identifier, in sorted order.",
+      items: {
+        type: "object",
+        required: ["resourceId", "outcome", "status", "version"],
+        properties: {
+          resourceId: { type: "string" },
+          outcome: { type: "string", enum: ["updated", "unchanged"] },
+          status: { type: "string", enum: ["draft", "active", "inactive"] },
+          version: { type: "integer", minimum: 1 }
+        }
+      }
+    },
+    duplicatesRemoved: { type: "integer", minimum: 0 }
+  }
+};
+
 const moderationAppeal: SchemaObject = {
   type: "object",
   required: [
@@ -620,33 +654,6 @@ const quarantineResourceRequest: SchemaObject = {
   }
 };
 
-const bulkResourceMutationResponse: SchemaObject = {
-  type: "object",
-  required: ["mutation", "results", "duplicatesRemoved"],
-  properties: {
-    mutation: {
-      type: "object",
-      required: ["type", "status"],
-      properties: {
-        type: { type: "string", enum: ["set_status"] },
-        status: { type: "string", enum: ["draft", "active", "inactive"] }
-      }
-    },
-    results: {
-      type: "array",
-      description: "One deterministic outcome per normalized identifier, in sorted order.",
-      items: {
-        type: "object",
-        required: ["resourceId", "outcome", "status", "version"],
-        properties: {
-          resourceId: { type: "string" },
-          outcome: { type: "string", enum: ["updated", "unchanged"] },
-          status: { type: "string", enum: ["draft", "active", "inactive"] },
-          version: { type: "integer", minimum: 1 }
-        }
-      }
-    },
-    duplicatesRemoved: { type: "integer", minimum: 0 }
 const submitAppealRequest: SchemaObject = {
   type: "object",
   required: ["reasonCode", "statement", "idempotencyKey"],

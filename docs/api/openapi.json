@@ -5,7 +5,7 @@
     "version": "0.1.0",
     "description": "Facilitator, seller catalog, discovery, and conformance APIs for LumenBazaar.",
     "x-release": {
-      "commit": "2af1063eed5b27c94a7e81638e3451ba65f65a25",
+      "commit": "6d8810c63cd90d539bc479e9066c3127ecdd7488",
       "version": "0.1.0",
       "protocol": "stellar-x402",
       "x402Version": 2,

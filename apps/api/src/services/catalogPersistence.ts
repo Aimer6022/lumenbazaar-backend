@@ -36,8 +36,6 @@ import {
   type ResourceIndexingQueue
 } from "./cataloging.js";
 import {
-  bulkResourceConflictError,
-  bulkResourceConflicts,
   InMemoryModerationAppealStore,
   OPEN_APPEAL_STATUSES,
   assertValidAppealTransition,
@@ -52,12 +50,14 @@ import {
   type TransitionAppealInput
 } from "./moderationAppeals.js";
 import {
+  bulkResourceConflictError,
+  bulkResourceConflicts,
   InMemoryResourceStore,
   assertQuarantinable,
   resourceMatchesFilters,
   resourceToMetadata,
-  type BulkSetResourceStatusInput,
   restoredStatusAfterQuarantine,
+  type BulkSetResourceStatusInput,
   type CreateResourceInput,
   type ListResourceFilters,
   type ResourceMutationOptions,
@@ -646,6 +646,9 @@ export class PrismaResourceStore implements ResourceStore {
         });
       }
       return results;
+    });
+  }
+
   async quarantineResource(resourceId: string, reasonCode: string) {
     return this.db.$transaction(async (tx) => {
       const current = await tx.resource.findUnique({ where: { id: resourceId } });
