@@ -187,11 +187,15 @@ export class BullMqWorkerBackend implements WorkerBackend {
   private readonly processed: WorkerJob[] = [];
   private readonly settlementQueue: Queue;
   private readonly deadLetterQueue: Queue;
+  private readonly resourceIndexingQueue: Queue;
+  private readonly searchSyncQueue: Queue;
 
   constructor(private readonly config: AppConfig) {
     this.connection = createBullMqConnection(config);
     this.settlementQueue = createBullMqQueue(queueNames.settlementConfirmation, config);
     this.deadLetterQueue = createBullMqQueue(queueNames.deadLetter, config);
+    this.resourceIndexingQueue = createBullMqQueue(queueNames.resourceIndexing, config);
+    this.searchSyncQueue = createBullMqQueue(queueNames.searchSync, config);
   }
 
   async start() {
@@ -261,7 +265,13 @@ export class BullMqWorkerBackend implements WorkerBackend {
             if (payload === null) return; // Job was quarantined
 
             await handleSearchSync(job as Job<SearchSyncJobData>, {
-              resolveSellerStatus: resolveSellerStatusFromDb
+              resolveSellerStatus: resolveSellerStatusFromDb,
+              // Drift detection emits idempotent repair jobs and its own
+              // cursor-based continuation jobs through the existing queues.
+              repairQueues: {
+                resourceIndexing: this.resourceIndexingQueue,
+                searchSync: this.searchSyncQueue
+              }
             });
             this.recordProcessedJob(job, queueNames.searchSync);
           }),
@@ -409,7 +419,12 @@ export class BullMqWorkerBackend implements WorkerBackend {
 
   async stop() {
     await Promise.all(this.workers.map((worker) => worker.close()));
-    await Promise.all([this.settlementQueue.close(), this.deadLetterQueue.close()]);
+    await Promise.all([
+      this.settlementQueue.close(),
+      this.deadLetterQueue.close(),
+      this.resourceIndexingQueue.close(),
+      this.searchSyncQueue.close()
+    ]);
     await this.connection.quit();
     await disconnectPrismaClient();
   }
