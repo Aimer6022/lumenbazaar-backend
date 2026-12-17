@@ -3,6 +3,8 @@ import { z } from "zod";
 
 import {
   classifySellerHttpOperation,
+  isSellerApiKeyScope,
+  isSellerApiKeyScopeSubset,
   isSellerOperationBlockedForSuspendedSeller,
   LumenError,
   sellerSuspendedError,
@@ -41,7 +43,11 @@ export type SellerApiKeyAuthOptions = {
  * rate-limit identity and invalid keys are rejected before consuming quota.
  * Requests without a seller API key keep the existing unauthenticated
  * (testnet/public) behaviour; requests carrying a malformed, revoked, or
- * expired seller key always fail closed.
+ * expired seller key always fail closed. A key-authenticated request may
+ * only reach seller-facing routes covered by its granted scopes (catalog
+ * read/write, seller read/write, payments:read, webhooks:manage); public
+ * read routes stay public for every caller. See
+ * docs/security/seller-api-key-scopes.md for the full boundary table.
  */
 export function registerSellerApiKeyAuth(app: FastifyInstance, options: SellerApiKeyAuthOptions) {
   app.addHook("onRequest", async (request) => {
@@ -137,6 +143,12 @@ export function registerSellerApiKeyAuth(app: FastifyInstance, options: SellerAp
       return;
     }
 
+    if (route === "/v1/resources/:id/restore" && method === "POST") {
+      requireScope(principal, "resources:write");
+      await requireResourceOwnership(request, principal, options);
+      return;
+    }
+
     if (route === "/v1/sellers/:sellerId/catalog" && method === "POST") {
       requireScope(principal, "resources:write");
       const sellerId = parseSellerIdParam(request);
@@ -146,12 +158,29 @@ export function registerSellerApiKeyAuth(app: FastifyInstance, options: SellerAp
       return;
     }
 
+    // Payment reads require the dedicated payments:read scope. No seller
+    // API key scope grants payment writes (creating or settling sessions),
+    // so key-authenticated payment writes fail closed.
+    if (route !== undefined && route.startsWith("/v1/payment-sessions")) {
+      if (method !== "GET") {
+        throw scopeDeniedError(principal, "payments:read");
+      }
+      requireScope(principal, "payments:read");
+      return;
+    }
+
+    if (route !== undefined && route.startsWith("/v1/receipts/:receiptId")) {
+      requireScope(principal, "payments:read");
+      return;
+    }
+
     if (route !== undefined && route.startsWith("/v1/sellers/:sellerId")) {
       const sellerId = parseSellerIdParam(request);
       if (sellerId !== principal.sellerId) {
         throw new LumenError("FORBIDDEN", "API key does not belong to this seller.");
       }
-      requireScope(principal, sellerReadScope(route, method));
+      requireScope(principal, sellerRouteScope(route, method));
+      requireNoScopeEscalation(request, principal, route, method);
     }
   });
 }
@@ -170,17 +199,81 @@ function presentedSellerApiKey(request: FastifyRequest) {
 
 function requireScope(principal: SellerApiKeyPrincipal, scope: SellerApiKeyScope) {
   if (!principal.scopes.includes(scope)) {
-    throw new LumenError("FORBIDDEN", `API key is missing the ${scope} scope.`, {
-      details: { requiredScope: scope }
-    });
+    throw scopeDeniedError(principal, scope);
   }
 }
 
-function sellerReadScope(route: string, method: string): SellerApiKeyScope {
+/**
+ * Scope failures use the public error model: FORBIDDEN with the required
+ * scope and the key's granted scopes (scope names are not secret; the key
+ * material itself is never included).
+ */
+function scopeDeniedError(principal: SellerApiKeyPrincipal, scope: SellerApiKeyScope) {
+  return new LumenError("FORBIDDEN", `API key is missing the ${scope} scope.`, {
+    details: { requiredScope: scope, grantedScopes: [...principal.scopes] }
+  });
+}
+
+function sellerRouteScope(route: string, method: string): SellerApiKeyScope {
+  // Webhook management is its own capability: seller:read/seller:write no
+  // longer suffice, so existing keys must be reissued with webhooks:manage.
+  if (
+    route === "/v1/sellers/:sellerId/webhooks" ||
+    route.startsWith("/v1/sellers/:sellerId/webhooks/")
+  ) {
+    return "webhooks:manage";
+  }
+  // Receipt streams and stream-access grants are payment reads.
+  if (
+    route === "/v1/sellers/:sellerId/receipts/stream" ||
+    route === "/v1/sellers/:sellerId/stream-access"
+  ) {
+    return "payments:read";
+  }
   if (method !== "GET") {
     return "seller:write";
   }
   return route === "/v1/sellers/:sellerId/resources" ? "resources:read" : "seller:read";
+}
+
+/**
+ * A key must not mint broader access than it holds: scopes requested when
+ * issuing a key, or when rotating one, have to be a subset of the calling
+ * key's granted scopes. Unknown scope values are rejected here as well as
+ * by body validation, so escalation attempts fail closed at the boundary.
+ */
+function requireNoScopeEscalation(
+  request: FastifyRequest,
+  principal: SellerApiKeyPrincipal,
+  route: string,
+  method: string
+) {
+  const isCreate = route === "/v1/sellers/:sellerId/api-keys" && method === "POST";
+  const isRotate = route === "/v1/sellers/:sellerId/api-keys/:keyId/rotate" && method === "POST";
+  if (!isCreate && !isRotate) {
+    return;
+  }
+
+  const body = z.object({ scopes: z.unknown().optional() }).safeParse(request.body);
+  const requested = body.success ? body.data.scopes : undefined;
+  if (requested === undefined) {
+    // Creation without scopes fails body validation downstream; rotation
+    // without scopes inherits the previous key's scopes (checked in the
+    // service against that key).
+    return;
+  }
+
+  if (
+    !Array.isArray(requested) ||
+    requested.some((scope) => typeof scope !== "string" || !isSellerApiKeyScope(scope)) ||
+    !isSellerApiKeyScopeSubset(requested as SellerApiKeyScope[], principal.scopes)
+  ) {
+    throw new LumenError(
+      "FORBIDDEN",
+      "API key cannot grant scopes beyond its own granted scopes.",
+      { details: { grantedScopes: [...principal.scopes] } }
+    );
+  }
 }
 
 function parseSellerIdParam(request: FastifyRequest) {

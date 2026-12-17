@@ -3264,7 +3264,15 @@
                     "minItems": 1,
                     "items": {
                       "type": "string",
-                      "enum": ["resources:read", "resources:write", "seller:read", "seller:write"]
+                      "enum": [
+                        "resources:read",
+                        "resources:write",
+                        "seller:read",
+                        "seller:write",
+                        "payments:read",
+                        "webhooks:manage"
+                      ],
+                      "description": "Fine-grained seller API key scope. A key can only access seller-facing routes covered by its granted scopes; see docs/security/seller-api-key-scopes.md."
                     }
                   },
                   "expiresInDays": {
@@ -3334,8 +3342,11 @@
                               "resources:read",
                               "resources:write",
                               "seller:read",
-                              "seller:write"
-                            ]
+                              "seller:write",
+                              "payments:read",
+                              "webhooks:manage"
+                            ],
+                            "description": "Fine-grained seller API key scope. A key can only access seller-facing routes covered by its granted scopes; see docs/security/seller-api-key-scopes.md."
                           }
                         },
                         "status": { "type": "string", "enum": ["active", "revoked"] },
@@ -3508,8 +3519,11 @@
                                 "resources:read",
                                 "resources:write",
                                 "seller:read",
-                                "seller:write"
-                              ]
+                                "seller:write",
+                                "payments:read",
+                                "webhooks:manage"
+                              ],
+                              "description": "Fine-grained seller API key scope. A key can only access seller-facing routes covered by its granted scopes; see docs/security/seller-api-key-scopes.md."
                             }
                           },
                           "status": { "type": "string", "enum": ["active", "revoked"] },
@@ -3685,8 +3699,11 @@
                               "resources:read",
                               "resources:write",
                               "seller:read",
-                              "seller:write"
-                            ]
+                              "seller:write",
+                              "payments:read",
+                              "webhooks:manage"
+                            ],
+                            "description": "Fine-grained seller API key scope. A key can only access seller-facing routes covered by its granted scopes; see docs/security/seller-api-key-scopes.md."
                           }
                         },
                         "status": { "type": "string", "enum": ["active", "revoked"] },
@@ -3853,7 +3870,15 @@
                       "type": "array",
                       "items": {
                         "type": "string",
-                        "enum": ["resources:read", "resources:write", "seller:read", "seller:write"]
+                        "enum": [
+                          "resources:read",
+                          "resources:write",
+                          "seller:read",
+                          "seller:write",
+                          "payments:read",
+                          "webhooks:manage"
+                        ],
+                        "description": "Fine-grained seller API key scope. A key can only access seller-facing routes covered by its granted scopes; see docs/security/seller-api-key-scopes.md."
                       }
                     },
                     "status": { "type": "string", "enum": ["active", "revoked"] },

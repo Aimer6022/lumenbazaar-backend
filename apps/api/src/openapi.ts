@@ -1,4 +1,4 @@
-import { getReleaseCommit, serviceName } from "@lumenbazaar/shared";
+import { getReleaseCommit, SELLER_API_KEY_SCOPES, serviceName } from "@lumenbazaar/shared";
 
 type HttpMethod = "get" | "post" | "patch" | "delete";
 type SchemaObject = Record<string, unknown>;
@@ -720,7 +720,11 @@ const receiptEventStream: SchemaObject = {
 
 const sellerApiKeyScope: SchemaObject = {
   type: "string",
-  enum: ["resources:read", "resources:write", "seller:read", "seller:write"]
+  // Derived from the shared vocabulary so the spec cannot drift from the
+  // scopes the API actually accepts and enforces.
+  enum: [...SELLER_API_KEY_SCOPES],
+  description:
+    "Fine-grained seller API key scope. A key can only access seller-facing routes covered by its granted scopes; see docs/security/seller-api-key-scopes.md."
 };
 
 const sellerApiKey: SchemaObject = {

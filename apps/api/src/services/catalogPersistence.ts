@@ -10,10 +10,10 @@ import {
   decodeCursor,
   encodeCursor,
   getTraceparent,
-  isSellerApiKeyScope,
   isSupportedNetwork,
   LumenError,
   normalizeLimit,
+  normalizeSellerApiKeyScopes,
   type AppConfig,
   type CatalogEvent,
   type JsonObject,
@@ -967,20 +967,16 @@ function mapSearchDocument(row: Prisma.SearchDocumentGetPayload<object>): Search
 }
 
 function mapSellerApiKey(row: Prisma.SellerApiKeyGetPayload<object>): SellerApiKeyRecord {
-  const scopes = row.scopes as unknown;
-  if (
-    !Array.isArray(scopes) ||
-    scopes.some((scope) => typeof scope !== "string" || !isSellerApiKeyScope(scope))
-  ) {
-    throw new Error("Stored seller API key scopes are invalid.");
-  }
   return {
     id: row.id,
     sellerId: row.sellerId,
     name: row.name,
     keyPrefix: row.keyPrefix,
     keyHash: row.keyHash,
-    scopes: scopes as SellerApiKeyScope[],
+    // Least-privilege migration: unknown stored scopes are dropped and an
+    // empty/legacy scope list normalizes to read-only defaults instead of
+    // failing the request or silently granting new capabilities.
+    scopes: normalizeSellerApiKeyScopes(row.scopes as unknown),
     status: row.status as SellerApiKey["status"],
     expiresAt: row.expiresAt?.toISOString() ?? null,
     lastUsedAt: row.lastUsedAt?.toISOString() ?? null,
