@@ -128,6 +128,13 @@ export const envSchema = z.object({
   FACILITATOR_KMS_ENDPOINT: optionalNonEmptyStringEnv,
   FACILITATOR_KMS_TIMEOUT_MS: z.coerce.number().int().positive().default(5_000),
   EVENT_STREAM_SIGNING_SECRET: optionalNonEmptyStringEnv,
+  /**
+   * Shared credential for moderation reviewers (resource quarantine and
+   * appeal decisions). When unset, reviewer actions fail closed: no
+   * request can quarantine a resource or decide an appeal over HTTP.
+   * Seller API keys never grant reviewer access.
+   */
+  MODERATION_REVIEWER_TOKEN: optionalNonEmptyStringEnv,
   STELLAR_MAX_TRANSACTION_FEE_STROOPS: z.coerce.number().int().positive().default(50_000),
   STELLAR_INCLUSION_FEE_STROOPS: z.coerce.number().int().positive().default(100),
   /**
@@ -518,6 +525,14 @@ export const configKeyMetadata: Record<keyof RawEnv, ConfigKeyMetadata> = {
       "Secret used to sign event-stream payloads. When unset, signed event streams are unavailable.",
     notes: "Supply via the hosting provider's secret manager; never commit a value."
   },
+  MODERATION_REVIEWER_TOKEN: {
+    owner: "api",
+    sensitivity: "secret",
+    section: "api",
+    description:
+      "Credential for moderation reviewers to quarantine resources and decide appeals. When unset, reviewer actions fail closed.",
+    notes: "Supply via the hosting provider's secret manager; never commit a value."
+  },
   STELLAR_MAX_TRANSACTION_FEE_STROOPS: {
     owner: "api, stellar-payments",
     sensitivity: "non-secret",
@@ -641,15 +656,9 @@ export type AppConfig = {
   eventStreams: {
     signingSecret: string | undefined;
   };
-  sellerApiKeyUsage: {
-    retentionDays: number;
-  };
-  catalog: {
-    schemaCache: {
-      maxEntries: number;
-      maxBytes: number;
-      ttlMs: number;
-    };
+  moderation: {
+    /** Reviewer credential; undefined disables reviewer HTTP actions (fail closed). */
+    reviewerToken: string | undefined;
   };
   features: {
     uptoScheme: boolean;
@@ -796,15 +805,8 @@ export function loadConfig(
     eventStreams: {
       signingSecret: env.EVENT_STREAM_SIGNING_SECRET
     },
-    sellerApiKeyUsage: {
-      retentionDays: env.SELLER_API_KEY_USAGE_RETENTION_DAYS
-    },
-    catalog: {
-      schemaCache: {
-        maxEntries: env.SCHEMA_CACHE_MAX_ENTRIES,
-        maxBytes: env.SCHEMA_CACHE_MAX_BYTES,
-        ttlMs: env.SCHEMA_CACHE_TTL_MS
-      }
+    moderation: {
+      reviewerToken: env.MODERATION_REVIEWER_TOKEN
     },
     features: {
       uptoScheme: env.ENABLE_UPTO_SCHEME

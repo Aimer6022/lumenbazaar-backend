@@ -66,7 +66,11 @@ import {
   createStaticCapabilityRegistry,
   type CapabilityRegistry
 } from "./services/capabilityRegistry.js";
-import { ResourceService } from "./services/resources.js";
+import {
+  InMemoryModerationAppealStore,
+  ModerationAppealService
+} from "./services/moderationAppeals.js";
+import { InMemoryResourceStore, ResourceService } from "./services/resources.js";
 import { SearchService } from "./services/search.js";
 import { SellerApiKeyService } from "./services/sellerApiKeys.js";
 import { SellerApiKeyUsageService } from "./services/sellerApiKeyUsage.js";
@@ -88,6 +92,7 @@ export type BuildApiAppOptions = {
   webhookService?: WebhookService;
   webhookEventService?: WebhookEventService;
   resourceService?: ResourceService;
+  moderationAppealService?: ModerationAppealService;
   catalogValidationService?: CatalogValidationService;
   catalogService?: CatalogService;
   discoveryService?: DiscoveryService;
@@ -461,7 +466,22 @@ export function buildApiApp(options: BuildApiAppOptions = {}) {
     ...(options.webhookService === undefined ? {} : { webhookService: options.webhookService }),
     resolveSellerStatus: (sellerId) => sellerService.getSellerStatus(sellerId)
   });
-  registerResourceRoutes(app, { resourceService });
+  const moderationAppealService =
+    options.moderationAppealService ??
+    new ModerationAppealService(
+      // When a resource service with an in-memory store is injected (tests),
+      // appeals must act on that same store, not a disconnected one.
+      options.resourceService !== undefined &&
+        resourceService.getStore() instanceof InMemoryResourceStore
+        ? new InMemoryModerationAppealStore(resourceService.getStore() as InMemoryResourceStore)
+        : catalogPersistence.moderationAppealStore,
+      auditLogService
+    );
+  registerResourceRoutes(app, {
+    resourceService,
+    moderationAppealService,
+    reviewerToken: config.moderation.reviewerToken
+  });
   registerDiscoveryRoutes(app, {
     catalogValidationService,
     catalogService,
