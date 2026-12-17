@@ -279,6 +279,12 @@ const seller: SchemaObject = {
     walletAddress: { type: "string" },
     domain: { type: "string" },
     domainVerifiedAt: { type: ["string", "null"], format: "date-time" },
+    domainVerificationExpiresAt: {
+      type: ["string", "null"],
+      format: "date-time",
+      description:
+        "When the current domain ownership evidence expires. Expired evidence must be renewed before sensitive catalog changes."
+    },
     status: {
       type: "string",
       enum: ["active", "suspended"],
@@ -289,6 +295,76 @@ const seller: SchemaObject = {
     suspensionReason: { type: ["string", "null"] },
     createdAt: { type: "string", format: "date-time" },
     updatedAt: { type: "string", format: "date-time" }
+  }
+};
+
+const sellerDomainVerificationState: SchemaObject = {
+  type: "string",
+  enum: ["unverified", "active", "expiring", "expired", "renewal-pending"],
+  description:
+    "Domain verification lifecycle state derived from persisted issue/expiry timestamps. Expired evidence is never reported as active."
+};
+
+const sellerDomainVerification: SchemaObject = {
+  type: "object",
+  required: [
+    "sellerId",
+    "domain",
+    "method",
+    "challengeToken",
+    "challenge",
+    "verified",
+    "state",
+    "domainVerifiedAt",
+    "verificationIssuedAt",
+    "verificationExpiresAt",
+    "challengeIssuedAt",
+    "renewalPendingAt"
+  ],
+  properties: {
+    sellerId: { type: "string" },
+    domain: { type: "string" },
+    method: { type: "string", enum: ["well-known", "dns"] },
+    challengeToken: {
+      type: "string",
+      description:
+        "Current challenge token. Rotated on every challenge issue and consumed on success, so prior challenges cannot renew verification."
+    },
+    challenge: { type: "string" },
+    verified: {
+      type: "boolean",
+      description: "Whether the persisted evidence is current (unexpired) right now."
+    },
+    state: sellerDomainVerificationState,
+    domainVerifiedAt: { type: ["string", "null"], format: "date-time" },
+    verificationIssuedAt: { type: ["string", "null"], format: "date-time" },
+    verificationExpiresAt: { type: ["string", "null"], format: "date-time" },
+    challengeIssuedAt: { type: "string", format: "date-time" },
+    renewalPendingAt: { type: ["string", "null"], format: "date-time" }
+  }
+};
+
+const sellerDomainVerificationStatus: SchemaObject = {
+  type: "object",
+  required: [
+    "sellerId",
+    "domain",
+    "method",
+    "verified",
+    "state",
+    "verificationIssuedAt",
+    "verificationExpiresAt",
+    "renewalPendingAt"
+  ],
+  properties: {
+    sellerId: { type: "string" },
+    domain: { type: "string" },
+    method: { type: ["string", "null"], enum: ["well-known", "dns", null] },
+    verified: { type: "boolean" },
+    state: sellerDomainVerificationState,
+    verificationIssuedAt: { type: ["string", "null"], format: "date-time" },
+    verificationExpiresAt: { type: ["string", "null"], format: "date-time" },
+    renewalPendingAt: { type: ["string", "null"], format: "date-time" }
   }
 };
 
@@ -329,7 +405,15 @@ const resource: SchemaObject = {
     inputSchema: jsonObject,
     outputSchema: jsonObject,
     extensions: jsonObject,
-    status: { type: "string", enum: ["draft", "active", "inactive"] },
+    status: {
+      type: "string",
+      enum: ["draft", "active", "inactive", "quarantined"],
+      description:
+        "quarantined is a reviewer-set moderation state: the resource is unavailable and only an accepted moderation appeal restores its pre-quarantine status. Sellers cannot set or clear it."
+    },
+    quarantinedAt: { type: ["string", "null"], format: "date-time" },
+    quarantineReasonCode: { type: ["string", "null"] },
+    statusBeforeQuarantine: { type: ["string", "null"] },
     version: {
       type: "integer",
       minimum: 1,
@@ -411,6 +495,214 @@ const rollbackResourceResponse: SchemaObject = {
   properties: {
     resource,
     version: resourceVersion
+  }
+};
+
+const bulkResourceMutationRequest: SchemaObject = {
+  type: "object",
+  additionalProperties: false,
+  required: ["resourceIds", "mutation"],
+  description:
+    "One bounded status change applied to resources the calling seller owns, all-or-nothing. Ownership, eligibility, and pinned expected versions are validated for the whole batch before commit. Duplicate identifiers are normalized (deduplicated and sorted) before processing. A seller API key with the resources:write scope is required. On rejection nothing changes and error.details.conflicts lists each conflicting identifier with reason not_found (unknown identifiers and other sellers' resources, indistinguishably), version_conflict, or ineligible_state. Changed resources are versioned and queued for search reindexing through the durable indexing path.",
+  properties: {
+    resourceIds: {
+      type: "array",
+      minItems: 1,
+      maxItems: 50,
+      items: { type: "string", minLength: 1, maxLength: 128 }
+    },
+    mutation: {
+      type: "object",
+      additionalProperties: false,
+      required: ["type", "status"],
+      properties: {
+        type: { type: "string", enum: ["set_status"] },
+        status: { type: "string", enum: ["draft", "active", "inactive"] }
+      }
+    },
+    expectedVersions: {
+      type: "object",
+      maxProperties: 50,
+      description:
+        "Optional optimistic-concurrency precondition per resource identifier: the version read. Identifiers not listed are still compare-and-swapped against the version read inside the transaction. Keys must appear in resourceIds.",
+      additionalProperties: { type: "integer", minimum: 1 }
+    }
+  }
+};
+
+const bulkResourceMutationResponse: SchemaObject = {
+  type: "object",
+  required: ["mutation", "results", "duplicatesRemoved"],
+  properties: {
+    mutation: {
+      type: "object",
+      required: ["type", "status"],
+      properties: {
+        type: { type: "string", enum: ["set_status"] },
+        status: { type: "string", enum: ["draft", "active", "inactive"] }
+      }
+    },
+    results: {
+      type: "array",
+      description: "One deterministic outcome per normalized identifier, in sorted order.",
+      items: {
+        type: "object",
+        required: ["resourceId", "outcome", "status", "version"],
+        properties: {
+          resourceId: { type: "string" },
+          outcome: { type: "string", enum: ["updated", "unchanged"] },
+          status: { type: "string", enum: ["draft", "active", "inactive"] },
+          version: { type: "integer", minimum: 1 }
+        }
+      }
+    },
+    duplicatesRemoved: { type: "integer", minimum: 0 }
+  }
+};
+
+const moderationAppeal: SchemaObject = {
+  type: "object",
+  required: [
+    "id",
+    "resourceId",
+    "sellerId",
+    "status",
+    "reasonCode",
+    "statement",
+    "version",
+    "createdAt",
+    "updatedAt"
+  ],
+  properties: {
+    id: { type: "string" },
+    resourceId: { type: "string" },
+    sellerId: { type: "string" },
+    status: {
+      type: "string",
+      enum: ["submitted", "under_review", "accepted", "rejected", "withdrawn"],
+      description:
+        "Appeal lifecycle. accepted, rejected, and withdrawn are terminal. Submitting, reviewing, rejecting, or withdrawing never republishes the resource; only accepted restores its pre-quarantine status."
+    },
+    reasonCode: {
+      type: "string",
+      enum: ["factual_error", "policy_misapplied", "remediated", "ownership_verified", "other"]
+    },
+    statement: { type: "string" },
+    idempotencyKey: { type: "string" },
+    reviewerId: { type: ["string", "null"] },
+    decisionReasonCode: {
+      type: ["string", "null"],
+      enum: [
+        "appeal_upheld",
+        "remediation_verified",
+        "policy_violation_confirmed",
+        "insufficient_evidence",
+        "duplicate_appeal",
+        "other",
+        null
+      ]
+    },
+    decisionNote: { type: ["string", "null"] },
+    decidedAt: { type: ["string", "null"], format: "date-time" },
+    withdrawnAt: { type: ["string", "null"], format: "date-time" },
+    version: { type: "integer", minimum: 1 },
+    createdAt: { type: "string", format: "date-time" },
+    updatedAt: { type: "string", format: "date-time" }
+  }
+};
+
+const moderationAppealTransition: SchemaObject = {
+  type: "object",
+  required: ["id", "appealId", "toStatus", "actorType", "actorId", "reasonCode", "createdAt"],
+  properties: {
+    id: { type: "string" },
+    appealId: { type: "string" },
+    fromStatus: {
+      type: ["string", "null"],
+      enum: ["submitted", "under_review", "accepted", "rejected", "withdrawn", null]
+    },
+    toStatus: {
+      type: "string",
+      enum: ["submitted", "under_review", "accepted", "rejected", "withdrawn"]
+    },
+    actorType: { type: "string", enum: ["seller", "reviewer"] },
+    actorId: { type: "string" },
+    reasonCode: { type: "string" },
+    note: { type: ["string", "null"] },
+    createdAt: { type: "string", format: "date-time" }
+  },
+  description: "Immutable audit history entry; transitions are append-only."
+};
+
+const moderationAppealWithHistory: SchemaObject = {
+  type: "object",
+  required: ["appeal", "transitions"],
+  properties: {
+    appeal: moderationAppeal,
+    transitions: { type: "array", items: moderationAppealTransition }
+  }
+};
+
+const quarantineResourceRequest: SchemaObject = {
+  type: "object",
+  required: ["reasonCode"],
+  properties: {
+    reasonCode: {
+      type: "string",
+      enum: ["policy_violation", "duplicate_content", "unsafe_target", "suspected_fraud", "other"]
+    }
+  }
+};
+
+const submitAppealRequest: SchemaObject = {
+  type: "object",
+  required: ["reasonCode", "statement", "idempotencyKey"],
+  properties: {
+    reasonCode: {
+      type: "string",
+      enum: ["factual_error", "policy_misapplied", "remediated", "ownership_verified", "other"]
+    },
+    statement: { type: "string", minLength: 1, maxLength: 4000 },
+    idempotencyKey: {
+      type: "string",
+      minLength: 8,
+      maxLength: 128,
+      description:
+        "Replay protection: resubmitting the same key with the same payload returns the original appeal; a different payload is a 409 conflict. May also be sent as the Idempotency-Key header."
+    }
+  }
+};
+
+const decideAppealRequest: SchemaObject = {
+  type: "object",
+  required: ["decision", "reasonCode"],
+  properties: {
+    decision: { type: "string", enum: ["accepted", "rejected"] },
+    reasonCode: {
+      type: "string",
+      enum: [
+        "appeal_upheld",
+        "remediation_verified",
+        "policy_violation_confirmed",
+        "insufficient_evidence",
+        "duplicate_appeal",
+        "other"
+      ]
+    },
+    note: { type: "string", maxLength: 2000 },
+    idempotencyKey: { type: "string", minLength: 8, maxLength: 128 }
+  }
+};
+
+const appealActionRequest: SchemaObject = {
+  type: "object",
+  properties: {
+    reasonCode: {
+      type: "string",
+      enum: ["factual_error", "policy_misapplied", "remediated", "ownership_verified", "other"]
+    },
+    note: { type: "string", maxLength: 2000 },
+    idempotencyKey: { type: "string", minLength: 8, maxLength: 128 }
   }
 };
 
@@ -971,10 +1263,31 @@ export const apiRouteContracts: RouteContract[] = [
     method: "post",
     path: "/v1/sellers/{sellerId}/verify-domain",
     operationId: "verifySellerDomain",
-    summary: "Create or complete a seller domain verification challenge.",
+    summary:
+      "Rotate a seller domain verification/renewal challenge, or complete it with evidence. Evidence is time-bounded and must be renewed before expiry.",
     tags: ["sellers"],
-    requestBody: jsonObject,
-    response: jsonObject
+    requestBody: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        method: { type: "string", enum: ["well-known", "dns"], default: "well-known" },
+        evidence: {
+          type: "string",
+          description:
+            "Published challenge evidence. Only the current (unrotated) challenge can verify or renew."
+        }
+      }
+    },
+    response: sellerDomainVerification
+  },
+  {
+    method: "get",
+    path: "/v1/sellers/{sellerId}/domain-verification",
+    operationId: "getSellerDomainVerification",
+    summary:
+      "Read the seller domain verification lifecycle state and issue/expiry timestamps without rotating the challenge.",
+    tags: ["sellers"],
+    response: sellerDomainVerificationStatus
   },
   {
     method: "post",
@@ -1062,6 +1375,17 @@ export const apiRouteContracts: RouteContract[] = [
     response: resource
   },
   {
+    method: "post",
+    path: "/v1/resources/bulk-mutations",
+    operationId: "bulkMutateResources",
+    summary:
+      "Apply one bounded status change to up to 50 owned resources, all-or-nothing. A rejected batch changes nothing and returns 409 CONFLICT with per-item conflicts in error.details.conflicts.",
+    tags: ["resources"],
+    privateResponse: true,
+    requestBody: bulkResourceMutationRequest,
+    response: bulkResourceMutationResponse
+  },
+  {
     method: "get",
     path: "/v1/resources/{id}",
     operationId: "getResource",
@@ -1131,6 +1455,84 @@ export const apiRouteContracts: RouteContract[] = [
     tags: ["resources"],
     privateResponse: true,
     response: jsonObject
+  },
+  {
+    method: "post",
+    path: "/v1/resources/{id}/quarantine",
+    operationId: "quarantineResource",
+    summary:
+      "Reviewer only: quarantine a resource, making it unavailable until an accepted appeal. Requires the reviewer credential (x-reviewer-token) and x-reviewer-id; fails closed when no reviewer credential is configured. Seller API keys are never accepted.",
+    tags: ["resources"],
+    privateResponse: true,
+    requestBody: quarantineResourceRequest,
+    response: resource
+  },
+  {
+    method: "post",
+    path: "/v1/resources/{id}/appeals",
+    operationId: "submitResourceAppeal",
+    summary:
+      "Owning seller only (seller API key, resources:write): appeal a quarantined resource. Submission does not republish the resource. One open appeal per resource; replaying the idempotency key returns the original appeal.",
+    tags: ["resources"],
+    privateResponse: true,
+    requestBody: submitAppealRequest,
+    response: moderationAppeal
+  },
+  {
+    method: "get",
+    path: "/v1/resources/{id}/appeals",
+    operationId: "listResourceAppeals",
+    summary: "List moderation appeals for a resource. Owning seller or reviewer only.",
+    tags: ["resources"],
+    privateResponse: true,
+    response: {
+      type: "object",
+      required: ["appeals"],
+      properties: { appeals: { type: "array", items: moderationAppeal } }
+    }
+  },
+  {
+    method: "get",
+    path: "/v1/resources/{id}/appeals/{appealId}",
+    operationId: "getResourceAppeal",
+    summary:
+      "Fetch a moderation appeal with its immutable transition history. Owning seller or reviewer only.",
+    tags: ["resources"],
+    privateResponse: true,
+    response: moderationAppealWithHistory
+  },
+  {
+    method: "post",
+    path: "/v1/resources/{id}/appeals/{appealId}/withdraw",
+    operationId: "withdrawResourceAppeal",
+    summary: "Owning seller only: withdraw an open appeal. The resource stays quarantined.",
+    tags: ["resources"],
+    privateResponse: true,
+    requestBody: appealActionRequest,
+    requestBodyRequired: false,
+    response: moderationAppeal
+  },
+  {
+    method: "post",
+    path: "/v1/resources/{id}/appeals/{appealId}/review",
+    operationId: "reviewResourceAppeal",
+    summary: "Reviewer only: mark an open appeal under review. The resource stays quarantined.",
+    tags: ["resources"],
+    privateResponse: true,
+    requestBody: appealActionRequest,
+    requestBodyRequired: false,
+    response: moderationAppeal
+  },
+  {
+    method: "post",
+    path: "/v1/resources/{id}/appeals/{appealId}/decision",
+    operationId: "decideResourceAppeal",
+    summary:
+      "Reviewer only: accept or reject an open appeal. Accepted restores the pre-quarantine status; rejected leaves the resource quarantined. Concurrent decisions: exactly one wins, the other receives 409 (or the original result when replaying its idempotency key).",
+    tags: ["resources"],
+    privateResponse: true,
+    requestBody: decideAppealRequest,
+    response: moderationAppeal
   },
   {
     method: "get",

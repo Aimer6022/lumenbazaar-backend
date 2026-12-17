@@ -72,6 +72,13 @@ export function registerSellerApiKeyAuth(app: FastifyInstance, options: SellerAp
       return;
     }
 
+    if (route === "/v1/resources/bulk-mutations" && method === "POST") {
+      // Ownership of every identifier in the batch is validated inside the
+      // bulk mutation transaction; the hook only enforces the write scope.
+      requireScope(principal, "resources:write");
+      return;
+    }
+
     if (route === "/v1/resources/:id" && (method === "PATCH" || method === "DELETE")) {
       requireScope(principal, "resources:write");
       await requireResourceOwnership(request, principal, options);
@@ -94,6 +101,27 @@ export function registerSellerApiKeyAuth(app: FastifyInstance, options: SellerAp
 
     if (route === "/v1/resources/:id/rollback" && method === "POST") {
       requireScope(principal, "resources:write");
+      await requireResourceOwnership(request, principal, options);
+      return;
+    }
+
+    // Moderation appeals: the owning seller submits/withdraws (write scope)
+    // and reads (read scope). Reviewer routes (quarantine/review/decision)
+    // are not seller routes at all; a seller key grants nothing there.
+    if (
+      (route === "/v1/resources/:id/appeals" && method === "POST") ||
+      (route === "/v1/resources/:id/appeals/:appealId/withdraw" && method === "POST")
+    ) {
+      requireScope(principal, "resources:write");
+      await requireResourceOwnership(request, principal, options);
+      return;
+    }
+
+    if (
+      (route === "/v1/resources/:id/appeals" && method === "GET") ||
+      (route === "/v1/resources/:id/appeals/:appealId" && method === "GET")
+    ) {
+      requireScope(principal, "resources:read");
       await requireResourceOwnership(request, principal, options);
       return;
     }

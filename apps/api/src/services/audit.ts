@@ -16,7 +16,7 @@ export type AuditLogInput = {
   action: string;
   correlationId?: string | null;
   actorId?: string | null;
-  actorType: "buyer" | "facilitator" | "seller" | "system";
+  actorType: "buyer" | "facilitator" | "seller" | "reviewer" | "system";
   metadata?: Record<string, unknown>;
   targetId?: string | null;
   targetType: string;
