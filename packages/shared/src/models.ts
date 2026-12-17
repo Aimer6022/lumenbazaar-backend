@@ -16,7 +16,14 @@ export type JsonObject = {
 };
 
 export type ResourceType = "http" | "mcp";
-export type ResourceStatus = "draft" | "active" | "inactive";
+/**
+ * Resource lifecycle status. `quarantined` is a moderation state: only a
+ * reviewer can set it, the resource is unavailable (excluded from discovery
+ * and search, which list `active` resources only), and only an accepted
+ * moderation appeal returns it to the status it held before quarantine.
+ * Sellers can never set or clear `quarantined` themselves.
+ */
+export type ResourceStatus = "draft" | "active" | "inactive" | "quarantined";
 export type PaymentScheme = "exact" | "upto";
 export type PaymentStatus =
   | "received"
@@ -124,6 +131,12 @@ export type Resource = {
   restoreDeadline?: string | null;
   /** When the resource was permanently purged (NULL if not purged). */
   purgedAt?: string | null;
+  /** When a reviewer quarantined the resource (NULL if not quarantined). */
+  quarantinedAt?: string | null;
+  /** Reason code recorded when the resource was quarantined. */
+  quarantineReasonCode?: string | null;
+  /** Status to restore if a moderation appeal is accepted. */
+  statusBeforeQuarantine?: string | null;
 };
 
 export type ResourceVersion = {

@@ -38,10 +38,26 @@ import {
 import {
   bulkResourceConflictError,
   bulkResourceConflicts,
+  InMemoryModerationAppealStore,
+  OPEN_APPEAL_STATUSES,
+  assertValidAppealTransition,
+  invalidAppealTransition,
+  type AppealStatus,
+  type DecisionReasonCode,
+  type ModerationAppeal,
+  type ModerationAppealStore,
+  type ModerationAppealTransition,
+  type QuarantineReasonCode,
+  type SubmitAppealInput,
+  type TransitionAppealInput
+} from "./moderationAppeals.js";
+import {
   InMemoryResourceStore,
+  assertQuarantinable,
   resourceMatchesFilters,
   resourceToMetadata,
   type BulkSetResourceStatusInput,
+  restoredStatusAfterQuarantine,
   type CreateResourceInput,
   type ListResourceFilters,
   type ResourceMutationOptions,
@@ -630,6 +646,63 @@ export class PrismaResourceStore implements ResourceStore {
         });
       }
       return results;
+  async quarantineResource(resourceId: string, reasonCode: string) {
+    return this.db.$transaction(async (tx) => {
+      const current = await tx.resource.findUnique({ where: { id: resourceId } });
+      if (current === null) {
+        throw new LumenError("RESOURCE_NOT_FOUND", "Resource was not found.");
+      }
+      assertQuarantinable(mapResource(current));
+      // Conditional update: only a still-unquarantined row at the version we
+      // read can transition, so concurrent quarantines cannot both win.
+      const matched = await tx.resource.updateMany({
+        where: { id: resourceId, version: current.version, status: { not: "quarantined" } },
+        data: {
+          status: "quarantined",
+          statusBeforeQuarantine: current.status,
+          quarantineReasonCode: reasonCode,
+          quarantinedAt: new Date(),
+          version: { increment: 1 }
+        }
+      });
+      if (matched.count === 0) {
+        throw new LumenError("CONFLICT", "Resource is already quarantined.", {
+          details: { resourceId }
+        });
+      }
+      await tx.searchDocument.updateMany({ where: { resourceId }, data: { stale: true } });
+      return mapResource(await tx.resource.findUniqueOrThrow({ where: { id: resourceId } }));
+    });
+  }
+
+  async releaseResourceQuarantine(resourceId: string) {
+    return this.db.$transaction(async (tx) => {
+      const current = await tx.resource.findUnique({ where: { id: resourceId } });
+      if (current === null) {
+        throw new LumenError("RESOURCE_NOT_FOUND", "Resource was not found.");
+      }
+      if (current.status !== "quarantined") {
+        throw new LumenError("CONFLICT", "Resource is not quarantined.", {
+          details: { resourceId, status: current.status }
+        });
+      }
+      const matched = await tx.resource.updateMany({
+        where: { id: resourceId, version: current.version, status: "quarantined" },
+        data: {
+          status: restoredStatusAfterQuarantine(current.statusBeforeQuarantine),
+          statusBeforeQuarantine: null,
+          quarantineReasonCode: null,
+          quarantinedAt: null,
+          version: { increment: 1 }
+        }
+      });
+      if (matched.count === 0) {
+        throw new LumenError("CONFLICT", "Resource is no longer quarantined.", {
+          details: { resourceId }
+        });
+      }
+      await tx.searchDocument.updateMany({ where: { resourceId }, data: { stale: true } });
+      return mapResource(await tx.resource.findUniqueOrThrow({ where: { id: resourceId } }));
     });
   }
 }
@@ -769,6 +842,273 @@ class BullMqResourceIndexingQueue implements ResourceIndexingQueue {
   }
 }
 
+/**
+ * Prisma moderation appeal store. Every operation runs in one transaction
+ * and transitions use a conditional UPDATE on (status, version), so two
+ * concurrent decisions cannot both win: the loser's update matches no row
+ * and is reported as a conflict. Acceptance releases the resource
+ * quarantine in the same transaction. Transition rows are insert-only.
+ */
+export class PrismaModerationAppealStore implements ModerationAppealStore {
+  constructor(private readonly db: PrismaClient) {}
+
+  async quarantineResource(resourceId: string, reasonCode: QuarantineReasonCode) {
+    return new PrismaResourceStore(this.db).quarantineResource(resourceId, reasonCode);
+  }
+
+  async submitAppeal(resourceId: string, sellerId: string, input: SubmitAppealInput) {
+    try {
+      return await this.db.$transaction(async (tx) => {
+        const replay = await tx.resourceModerationAppeal.findUnique({
+          where: { sellerId_idempotencyKey: { sellerId, idempotencyKey: input.idempotencyKey } }
+        });
+        if (replay !== null) {
+          if (
+            replay.resourceId !== resourceId ||
+            replay.reasonCode !== input.reasonCode ||
+            replay.statement !== input.statement
+          ) {
+            throw new LumenError(
+              "CONFLICT",
+              "Idempotency key was already used for a different appeal submission."
+            );
+          }
+          return { appeal: mapModerationAppeal(replay), replayed: true };
+        }
+        const resource = await tx.resource.findUnique({ where: { id: resourceId } });
+        if (resource === null) {
+          throw new LumenError("RESOURCE_NOT_FOUND", "Resource was not found.");
+        }
+        if (resource.sellerId !== sellerId) {
+          throw new LumenError("FORBIDDEN", "Seller does not own this resource.");
+        }
+        if (resource.status !== "quarantined") {
+          throw new LumenError("CONFLICT", "Only a quarantined resource can be appealed.", {
+            details: { resourceId, status: resource.status }
+          });
+        }
+        const open = await tx.resourceModerationAppeal.findFirst({
+          where: { resourceId, status: { in: [...OPEN_APPEAL_STATUSES] } }
+        });
+        if (open !== null) {
+          throw new LumenError("CONFLICT", "An open appeal already exists for this resource.", {
+            details: { resourceId }
+          });
+        }
+        const appeal = await tx.resourceModerationAppeal.create({
+          data: {
+            resourceId,
+            sellerId,
+            status: "submitted",
+            reasonCode: input.reasonCode,
+            statement: input.statement,
+            idempotencyKey: input.idempotencyKey
+          }
+        });
+        await tx.resourceModerationAppealTransition.create({
+          data: {
+            appealId: appeal.id,
+            fromStatus: null,
+            toStatus: "submitted",
+            actorType: "seller",
+            actorId: sellerId,
+            reasonCode: input.reasonCode,
+            idempotencyKey: input.idempotencyKey
+          }
+        });
+        // Deliberately no resource mutation: submission never republishes.
+        return { appeal: mapModerationAppeal(appeal), replayed: false };
+      });
+    } catch (error) {
+      // The partial unique index (one open appeal per resource) and the
+      // idempotency unique index are the backstop for racing submissions.
+      if (isUniqueViolation(error)) {
+        throw new LumenError(
+          "CONFLICT",
+          "An open appeal already exists for this resource, or the idempotency key was reused."
+        );
+      }
+      throw error;
+    }
+  }
+
+  async transitionAppeal(appealId: string, input: TransitionAppealInput) {
+    try {
+      return await this.db.$transaction(async (tx) => {
+        const current = await tx.resourceModerationAppeal.findUnique({
+          where: { id: appealId }
+        });
+        if (current === null) {
+          throw new LumenError("RESOURCE_NOT_FOUND", "Moderation appeal was not found.", {
+            details: { appealId }
+          });
+        }
+        if (input.idempotencyKey !== undefined) {
+          const replay = await tx.resourceModerationAppealTransition.findUnique({
+            where: {
+              appealId_idempotencyKey: { appealId, idempotencyKey: input.idempotencyKey }
+            }
+          });
+          if (replay !== null) {
+            if (replay.toStatus !== input.toStatus || replay.actorId !== input.actorId) {
+              throw new LumenError(
+                "CONFLICT",
+                "Idempotency key was already used for a different appeal transition."
+              );
+            }
+            return { appeal: mapModerationAppeal(current), replayed: true };
+          }
+        }
+        const fromStatus = assertValidAppealTransition(current.status, input.toStatus);
+        const now = new Date();
+        const matched = await tx.resourceModerationAppeal.updateMany({
+          where: { id: appealId, status: fromStatus, version: current.version },
+          data: {
+            status: input.toStatus,
+            version: { increment: 1 },
+            ...(input.actorType === "reviewer" ? { reviewerId: input.actorId } : {}),
+            ...(input.toStatus === "accepted" || input.toStatus === "rejected"
+              ? {
+                  decisionReasonCode: input.reasonCode,
+                  decisionNote: input.note ?? null,
+                  decidedAt: now
+                }
+              : {}),
+            ...(input.toStatus === "withdrawn" ? { withdrawnAt: now } : {})
+          }
+        });
+        if (matched.count === 0) {
+          const fresh = await tx.resourceModerationAppeal.findUnique({
+            where: { id: appealId }
+          });
+          throw invalidAppealTransition(fresh?.status ?? current.status, input.toStatus);
+        }
+        await tx.resourceModerationAppealTransition.create({
+          data: {
+            appealId,
+            fromStatus,
+            toStatus: input.toStatus,
+            actorType: input.actorType,
+            actorId: input.actorId,
+            reasonCode: input.reasonCode,
+            note: input.note ?? null,
+            idempotencyKey: input.idempotencyKey ?? null
+          }
+        });
+        if (input.toStatus === "accepted") {
+          const resource = await tx.resource.findUnique({
+            where: { id: current.resourceId }
+          });
+          if (resource === null || resource.status !== "quarantined") {
+            throw new LumenError("CONFLICT", "Resource is no longer quarantined.", {
+              details: { resourceId: current.resourceId, status: resource?.status ?? null }
+            });
+          }
+          const released = await tx.resource.updateMany({
+            where: { id: resource.id, version: resource.version, status: "quarantined" },
+            data: {
+              status: restoredStatusAfterQuarantine(resource.statusBeforeQuarantine),
+              statusBeforeQuarantine: null,
+              quarantineReasonCode: null,
+              quarantinedAt: null,
+              version: { increment: 1 }
+            }
+          });
+          if (released.count === 0) {
+            throw new LumenError("CONFLICT", "Resource is no longer quarantined.", {
+              details: { resourceId: current.resourceId }
+            });
+          }
+          await tx.searchDocument.updateMany({
+            where: { resourceId: resource.id },
+            data: { stale: true }
+          });
+        }
+        const appeal = await tx.resourceModerationAppeal.findUniqueOrThrow({
+          where: { id: appealId }
+        });
+        return { appeal: mapModerationAppeal(appeal), replayed: false };
+      });
+    } catch (error) {
+      if (isUniqueViolation(error)) {
+        throw new LumenError(
+          "CONFLICT",
+          "Idempotency key was already used for a different appeal transition."
+        );
+      }
+      throw error;
+    }
+  }
+
+  async getAppeal(appealId: string) {
+    const row = await this.db.resourceModerationAppeal.findUnique({ where: { id: appealId } });
+    return row === null ? undefined : mapModerationAppeal(row);
+  }
+
+  async listAppealsForResource(resourceId: string) {
+    const rows = await this.db.resourceModerationAppeal.findMany({
+      where: { resourceId },
+      orderBy: [{ createdAt: "asc" }, { id: "asc" }]
+    });
+    return rows.map(mapModerationAppeal);
+  }
+
+  async listTransitions(appealId: string) {
+    const rows = await this.db.resourceModerationAppealTransition.findMany({
+      where: { appealId },
+      orderBy: [{ createdAt: "asc" }, { id: "asc" }]
+    });
+    return rows.map(mapModerationAppealTransition);
+  }
+
+  async resourceSellerId(resourceId: string) {
+    const row = await this.db.resource.findUnique({
+      where: { id: resourceId },
+      select: { sellerId: true }
+    });
+    return row?.sellerId;
+  }
+}
+
+function mapModerationAppeal(
+  row: Prisma.ResourceModerationAppealGetPayload<object>
+): ModerationAppeal {
+  return {
+    id: row.id,
+    resourceId: row.resourceId,
+    sellerId: row.sellerId,
+    status: row.status as AppealStatus,
+    reasonCode: row.reasonCode as ModerationAppeal["reasonCode"],
+    statement: row.statement,
+    idempotencyKey: row.idempotencyKey,
+    reviewerId: row.reviewerId,
+    decisionReasonCode: row.decisionReasonCode as DecisionReasonCode | null,
+    decisionNote: row.decisionNote,
+    decidedAt: row.decidedAt?.toISOString() ?? null,
+    withdrawnAt: row.withdrawnAt?.toISOString() ?? null,
+    version: row.version,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString()
+  };
+}
+
+function mapModerationAppealTransition(
+  row: Prisma.ResourceModerationAppealTransitionGetPayload<object>
+): ModerationAppealTransition {
+  return {
+    id: row.id,
+    appealId: row.appealId,
+    fromStatus: row.fromStatus as AppealStatus | null,
+    toStatus: row.toStatus as AppealStatus,
+    actorType: row.actorType as ModerationAppealTransition["actorType"],
+    actorId: row.actorId,
+    reasonCode: row.reasonCode,
+    note: row.note,
+    idempotencyKey: row.idempotencyKey,
+    createdAt: row.createdAt.toISOString()
+  };
+}
+
 export function createCatalogPersistence(config: AppConfig) {
   if (
     process.env.VITEST !== undefined ||
@@ -776,10 +1116,14 @@ export function createCatalogPersistence(config: AppConfig) {
     config.nodeEnv !== "production" ||
     config.lumenEnv === "local"
   ) {
+    const resourceStore = new InMemoryResourceStore();
     return {
       sellerStore: new InMemorySellerStore() as SellerStore,
       sellerApiKeyStore: new InMemorySellerApiKeyStore() as SellerApiKeyStore,
-      resourceStore: new InMemoryResourceStore() as ResourceStore,
+      resourceStore: resourceStore as ResourceStore,
+      moderationAppealStore: new InMemoryModerationAppealStore(
+        resourceStore
+      ) as ModerationAppealStore,
       eventStore: new InMemoryCatalogEventStore() as CatalogEventStore,
       searchDocumentStore: new InMemorySearchDocumentStore() as SearchDocumentStore,
       indexingQueue: new InMemoryResourceIndexingQueue() as ResourceIndexingQueue,
@@ -794,6 +1138,7 @@ export function createCatalogPersistence(config: AppConfig) {
     sellerStore: new PrismaSellerStore(db) as SellerStore,
     sellerApiKeyStore: new PrismaSellerApiKeyStore(db) as SellerApiKeyStore,
     resourceStore: new PrismaResourceStore(db) as ResourceStore,
+    moderationAppealStore: new PrismaModerationAppealStore(db) as ModerationAppealStore,
     eventStore: new PrismaCatalogEventStore(db) as CatalogEventStore,
     searchDocumentStore: new PrismaSearchDocumentStore(db) as SearchDocumentStore,
     indexingQueue: new BullMqResourceIndexingQueue(queue) as ResourceIndexingQueue,
@@ -911,7 +1256,10 @@ function mapResource(row: Prisma.ResourceGetPayload<object>): Resource {
     deletedAt: row.deletedAt?.toISOString() ?? null,
     deletedBy: row.deletedBy,
     restoreDeadline: row.restoreDeadline?.toISOString() ?? null,
-    purgedAt: row.purgedAt?.toISOString() ?? null
+    purgedAt: row.purgedAt?.toISOString() ?? null,
+    quarantinedAt: row.quarantinedAt?.toISOString() ?? null,
+    quarantineReasonCode: row.quarantineReasonCode,
+    statusBeforeQuarantine: row.statusBeforeQuarantine
   };
 }
 

@@ -99,6 +99,9 @@ model Resource {
   deletedBy           String?
   restoreDeadline     DateTime?
   purgedAt            DateTime?
+  quarantinedAt       DateTime?
+  quarantineReasonCode String?
+  statusBeforeQuarantine String?
   seller              Seller               @relation(fields: [sellerId], references: [id], onDelete: Restrict)
   versions            ResourceVersion[]
   schemas             ResourceSchema[]
@@ -111,6 +114,7 @@ model Resource {
   searchDocument      SearchDocument?
   fingerprint         ResourceFingerprint?
   duplicateFlags      ResourceDuplicateFlag[]
+  moderationAppeals   ResourceModerationAppeal[]
 
   @@index([sellerId])
   @@index([network, assetCode])
@@ -615,4 +619,55 @@ model PaymentStateTransitionAudit {
   @@index([correlationId])
   @@index([priorStatus, nextStatus])
   @@index([timestamp])
+}
+
+// Moderation appeal lifecycle (issue #149). A seller may appeal a
+// quarantined resource; submitting or withdrawing an appeal never changes
+// the resource status. Only a reviewer decision of "accepted" restores the
+// pre-quarantine status. At most one open (submitted/under_review) appeal
+// per resource is enforced by a partial unique index in the migration,
+// which Prisma cannot express in the schema.
+model ResourceModerationAppeal {
+  id                 String   @id @default(cuid())
+  resourceId         String
+  sellerId           String
+  status             String   @default("submitted") // submitted, under_review, accepted, rejected, withdrawn
+  reasonCode         String
+  statement          String
+  idempotencyKey     String
+  reviewerId         String?
+  decisionReasonCode String?
+  decisionNote       String?
+  decidedAt          DateTime?
+  withdrawnAt        DateTime?
+  version            Int      @default(1)
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+  resource           Resource @relation(fields: [resourceId], references: [id], onDelete: Restrict)
+  transitions        ResourceModerationAppealTransition[]
+
+  @@unique([sellerId, idempotencyKey])
+  @@index([resourceId, status])
+  @@index([sellerId, createdAt])
+  @@index([status, createdAt])
+}
+
+// Append-only audit history for appeal transitions. Rows are never updated
+// or deleted: the store exposes no mutators and the migration installs a
+// trigger that rejects UPDATE/DELETE at the database level.
+model ResourceModerationAppealTransition {
+  id             String   @id @default(cuid())
+  appealId       String
+  fromStatus     String?
+  toStatus       String
+  actorType      String   // seller, reviewer
+  actorId        String
+  reasonCode     String
+  note           String?
+  idempotencyKey String?
+  createdAt      DateTime @default(now())
+  appeal         ResourceModerationAppeal @relation(fields: [appealId], references: [id], onDelete: Restrict)
+
+  @@unique([appealId, idempotencyKey])
+  @@index([appealId, createdAt])
 }

@@ -7,3 +7,4 @@
  * point exposes exactly those schemas.
  */
 export * from "./schemas.js";
+export * from "./validation.js";

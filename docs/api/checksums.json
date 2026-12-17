@@ -6,19 +6,19 @@
     "x402PackageVersion": "2.28.0"
   },
   "algorithm": "sha256",
-  "generatedAt": "2026-12-17T01:36:57.017Z",
+  "generatedAt": "2026-12-17T01:40:00.631Z",
   "artifacts": [
     {
       "name": "openapi.json",
       "path": "docs/api/openapi.json",
-      "checksum": "b127affff6e277b44a4fbc1f7f0e5c8f3599242d4e3212e80d88fb59792188d6",
-      "bytes": 327635
+      "checksum": "9d7b3bbc191c7250fd0a72346f01848ecf3fe164a5799fa84647776d0b0a175f",
+      "bytes": 387659
     },
     {
       "name": "openapi.md",
       "path": "docs/api/openapi.md",
-      "checksum": "77e7e6e7c34a665dfe97a60089ae17a93e8a68cda2e756f87b0cebf37ebfe764",
-      "bytes": 13895
+      "checksum": "575eb7afe075e87bb8b480b8d219ffd2d1fb0d56468afc394fa1a67147c8de92",
+      "bytes": 17219
     },
     {
       "name": "conformance.json",

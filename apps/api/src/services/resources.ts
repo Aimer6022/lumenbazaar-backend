@@ -49,18 +49,24 @@ export const createResourceSchema = z.object({
   status: z.enum(["draft", "active", "inactive"]).default("active")
 });
 
-export const updateResourceSchema = createResourceSchema.partial().omit({ sellerId: true }).extend({
-  /**
-   * Optimistic-concurrency precondition: the resource `version` the caller
-   * read. The update only applies when it still matches the stored version.
-   * Equivalent to the `If-Match` header; the header wins when both are sent.
-   */
-  version: z.number().int().positive().optional()
-});
+export const updateResourceSchema = createResourceSchema
+  .partial()
+  .omit({ sellerId: true })
+  .extend({
+    // `quarantined` is accepted by the schema only so the service can reject
+    // it explicitly: sellers can never set or clear moderation state.
+    status: z.enum(["draft", "active", "inactive", "quarantined"]).optional(),
+    /**
+     * Optimistic-concurrency precondition: the resource `version` the caller
+     * read. The update only applies when it still matches the stored version.
+     * Equivalent to the `If-Match` header; the header wins when both are sent.
+     */
+    version: z.number().int().positive().optional()
+  });
 
 export const listResourcesSchema = z.object({
   sellerId: z.string().optional(),
-  status: z.enum(["draft", "active", "inactive"]).optional(),
+  status: z.enum(["draft", "active", "inactive", "quarantined"]).optional(),
   network: z.enum(["stellar:testnet", "stellar:pubnet"]).optional(),
   asset: z.string().optional(),
   type: z.enum(["http", "mcp"]).optional(),
@@ -254,6 +260,15 @@ export type ResourceStore = {
   bulkSetResourceStatus: (
     input: BulkSetResourceStatusInput
   ) => Promise<BulkResourceMutationItemResult[]>;
+   * Reviewer-only moderation transition into `quarantined`, remembering the
+   * prior status. Rejects when already quarantined, deleted, or purged.
+   */
+  quarantineResource: (resourceId: string, reasonCode: string) => Promise<Resource>;
+  /**
+   * Restore the pre-quarantine status after an accepted appeal. Only valid
+   * from `quarantined`; an unknown prior status fails closed to `inactive`.
+   */
+  releaseResourceQuarantine: (resourceId: string) => Promise<Resource>;
 };
 
 export type ResourceFingerprintService = {
@@ -656,6 +671,71 @@ export class InMemoryResourceStore implements ResourceStore {
   }
 }
 
+  async quarantineResource(resourceId: string, reasonCode: string) {
+    return this.quarantineResourceSync(resourceId, reasonCode);
+  }
+
+  async releaseResourceQuarantine(resourceId: string) {
+    return this.releaseResourceQuarantineSync(resourceId);
+  }
+
+  /**
+   * Synchronous quarantine transition. The moderation appeal store calls
+   * this inside its own critical section (no awaits between the appeal
+   * check and the resource mutation), so concurrent decisions cannot
+   * interleave in-process. The Prisma store enforces the same rule with a
+   * conditional UPDATE inside a transaction.
+   */
+  quarantineResourceSync(resourceId: string, reasonCode: string): Resource {
+    const existing = this.resources.get(resourceId);
+    if (existing === undefined) {
+      throw new LumenError("RESOURCE_NOT_FOUND", "Resource was not found.");
+    }
+    assertQuarantinable(existing);
+    const now = new Date().toISOString();
+    const quarantined: Resource = {
+      ...existing,
+      status: "quarantined",
+      statusBeforeQuarantine: existing.status,
+      quarantineReasonCode: reasonCode,
+      quarantinedAt: now,
+      version: existing.version + 1,
+      updatedAt: now
+    };
+    this.resources.set(resourceId, quarantined);
+    return quarantined;
+  }
+
+  releaseResourceQuarantineSync(resourceId: string): Resource {
+    const existing = this.resources.get(resourceId);
+    if (existing === undefined) {
+      throw new LumenError("RESOURCE_NOT_FOUND", "Resource was not found.");
+    }
+    if (existing.status !== "quarantined") {
+      throw new LumenError("CONFLICT", "Resource is not quarantined.", {
+        details: { resourceId, status: existing.status }
+      });
+    }
+    const now = new Date().toISOString();
+    const released: Resource = {
+      ...existing,
+      status: restoredStatusAfterQuarantine(existing.statusBeforeQuarantine),
+      statusBeforeQuarantine: null,
+      quarantineReasonCode: null,
+      quarantinedAt: null,
+      version: existing.version + 1,
+      updatedAt: now
+    };
+    this.resources.set(resourceId, released);
+    return released;
+  }
+
+  /** Current stored resource, for synchronous moderation checks. */
+  peekResource(resourceId: string): Resource | undefined {
+    return this.resources.get(resourceId);
+  }
+}
+
 export class ResourceService {
   constructor(
     private readonly config: AppConfig,
@@ -764,6 +844,16 @@ export class ResourceService {
     }
 
     const patch = updateResourceSchema.parse(input);
+    // Moderation state is reviewer-owned: a quarantined resource cannot be
+    // edited (or republished) by its seller, and no update may move a
+    // resource into quarantine. Only an accepted appeal releases it.
+    if (existing.status === "quarantined" || patch.status === "quarantined") {
+      throw new LumenError(
+        "FORBIDDEN",
+        "Quarantined resources cannot be updated; submit a moderation appeal instead.",
+        { details: { resourceId, status: existing.status } }
+      );
+    }
     const expectedVersion = resolveExpectedVersion(options?.expectedVersion, patch.version);
     const normalized = normalizeResourceInput(mergeResourcePatch(existing, patch), this.config);
 
@@ -1030,6 +1120,15 @@ export class ResourceService {
         }
       });
       throw new LumenError("FORBIDDEN", "API key does not own this resource.");
+    }
+
+    // Rollback would restore a pre-quarantine status, bypassing moderation.
+    if (existing.status === "quarantined") {
+      throw new LumenError(
+        "FORBIDDEN",
+        "Quarantined resources cannot be rolled back; submit a moderation appeal instead.",
+        { details: { resourceId, status: existing.status } }
+      );
     }
 
     await this.sellerService.requireActiveSeller(existing.sellerId, "write");
@@ -1301,4 +1400,32 @@ export function resourceToMetadata(resource: Resource): JsonObject {
     extensions: resource.extensions,
     status: resource.status
   };
+}
+
+/** Fail closed: only a live, non-quarantined resource can be quarantined. */
+export function assertQuarantinable(resource: Resource): void {
+  if (resource.status === "quarantined") {
+    throw new LumenError("CONFLICT", "Resource is already quarantined.", {
+      details: { resourceId: resource.id, status: resource.status }
+    });
+  }
+  if (
+    (resource.deletedAt !== null && resource.deletedAt !== undefined) ||
+    (resource.purgedAt !== null && resource.purgedAt !== undefined)
+  ) {
+    throw new LumenError("CONFLICT", "A deleted resource cannot be quarantined.", {
+      details: { resourceId: resource.id }
+    });
+  }
+}
+
+/**
+ * Status an accepted appeal restores. Anything unrecognized (including a
+ * missing or itself-quarantined prior status) fails closed to `inactive`
+ * so an appeal can never publish more than was there before quarantine.
+ */
+export function restoredStatusAfterQuarantine(
+  prior: string | null | undefined
+): "draft" | "active" | "inactive" {
+  return prior === "draft" || prior === "active" || prior === "inactive" ? prior : "inactive";
 }
