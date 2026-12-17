@@ -26,6 +26,7 @@ import {
 } from "@lumenbazaar/stellar-payments";
 
 import { registerErrorHandling } from "./http/errors.js";
+import { createRequestContext, runWithRequestContext } from "./http/requestContext.js";
 import { registerRateLimitHook } from "./http/rateLimit.js";
 import { registerSellerApiKeyAuth } from "./http/sellerApiKeyAuth.js";
 import { registerConformanceRoutes } from "./routes/conformance.js";
@@ -169,20 +170,27 @@ export function buildApiApp(options: BuildApiAppOptions = {}) {
   registerErrorHandling(app);
 
   const requestSpans = new WeakMap<object, ReturnType<typeof startTraceSpan>>();
+  const requestContexts = new WeakMap<object, ReturnType<typeof createRequestContext>>();
+
   app.addHook("onRequest", (request, reply, done) => {
+    const context = createRequestContext(request);
+    requestContexts.set(request, context);
+
     const incomingTraceparent =
       typeof request.headers.traceparent === "string" ? request.headers.traceparent : undefined;
     runWithTraceparent(incomingTraceparent, () => {
-      const span = startTraceSpan("http.server.request", {
-        "http.request.method": request.method
-      });
-      requestSpans.set(request, span);
-      runWithCorrelationId(request.id, () => {
-        span.run(() => {
-          if (span.traceparent !== undefined) reply.header("traceparent", span.traceparent);
-          reply.header("x-request-id", request.id);
-          reply.header("x-correlation-id", request.id);
-          done();
+      runWithRequestContext(context, () => {
+        const span = startTraceSpan("http.server.request", {
+          "http.request.method": request.method
+        });
+        requestSpans.set(request, span);
+        runWithCorrelationId(request.id, () => {
+          span.run(() => {
+            if (span.traceparent !== undefined) reply.header("traceparent", span.traceparent);
+            reply.header("x-request-id", request.id);
+            reply.header("x-correlation-id", request.id);
+            done();
+          });
         });
       });
     });
